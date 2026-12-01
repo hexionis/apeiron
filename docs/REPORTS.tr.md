@@ -102,14 +102,27 @@ Kanıt snapshot kimlikleridir: bir kimlik, altındaki her baytı ve ondan öncek
 | Md. 21(2)(i) Erişim denetimi politikaları | A.5.15 |
 | Md. 21(2)(j) Çok faktörlü kimlik doğrulama | A.5.17 |
 
+### 3.2 Deponun politikası
+
+Bir depo kendi politikasını `apeiron/policy` ref'inde tutar; böylece raporu kim yaparsa yapsın, her kopya ve her rapor aynı kuralları okur:
+
+```bash
+apeiron policy verify 30            # en az her 30 günde bir bütünüyle doğrulanır
+apeiron policy fresh 'backup/*' 1   # her gün yeni bir yedek
+apeiron policy fresh 'folder/*' 2   # her senkron klasör iki gün içinde senkronlanır
+apeiron policy                      # kuralları gösterir
+```
+
+Bir `fresh` kuralı, `--stale-days`'in yerine bir ref'in kaç gün sonra eskimiş sayılacağını belirler; bir ref'i birden çok kural kapsıyorsa en sıkı olanı geçerlidir, `0` bir kuralı kaldırır. `folder/…` ref'lerini senkron turları yazar (SYNC.tr.md §3); bu yüzden onlara konan bir kural, senkron klasörlerin senkronlanmaya devam etmesini ister. Bir `verify` kuralı, hasarsız son tam doğrulama (bu deponun işlem günlüğüne yazan herhangi bir kopyada `apeiron verify` ya da `report --verify`, FORMAT.tr.md §9.5) gün sayısından eskiyse ya da hiç yapılmamışsa bir bulgu üretir. *Depo* bölümü kuralları ve son doğrulamayı gösterir; JSON'da bunlar `policy` ve `last_verified`'dır. Programlar için aynısı `policy` ve `set_policy` işlemleridir (API.tr.md §8.3).
+
 ## 4. Bulgular
 
 | Düzey | Ne zaman |
 | --- | --- |
 | Sorun | `--verify` bozuk veri buldu; depo açılırken bozuk dosyalar bulundu; bir uzak depo yanıt vermedi; bir ref bir uzak depoda geride, yok ya da farklı; denetim kaydı eksiksiz değil |
-| Uyarı | Bir ref eskimiş; depo şifreli değil; kurtarma anahtarı olmadan şifreli; hiç uzak deposu yok, yani her yedek tek bir yerde duruyor; denetim kaydının en eski parçaları kaldırılmış (AUDIT.tr.md §3) |
+| Uyarı | Bir ref eskimiş; veri politikanın istediği sıklıkta doğrulanmamış (§3.2); depo şifreli değil; kurtarma anahtarı olmadan şifreli; hiç uzak deposu yok, yani her yedek tek bir yerde duruyor; denetim kaydının en eski parçaları kaldırılmış (AUDIT.tr.md §3) |
 
-JSON'da her bulgunun bir `level` alanı, İngilizce bir `text` alanı ve bilgileriyle birlikte bir `code` alanı vardır; böylece bir program ya da sayfa bulguyu başka bir dilde söyleyebilir: `damaged` (`files`, `objects`), `damaged_on_open` (`files`), `remote_down` (`remote`, `message`), `copy` (`name`, `remote`, `state`), `stale` (`name`, `days`), `not_encrypted`, `no_recovery_key`, `no_remote`, `audit_trimmed` (`first`), `audit_broken` (`message`).
+JSON'da her bulgunun bir `level` alanı, İngilizce bir `text` alanı ve bilgileriyle birlikte bir `code` alanı vardır; böylece bir program ya da sayfa bulguyu başka bir dilde söyleyebilir: `damaged` (`files`, `objects`), `damaged_on_open` (`files`), `remote_down` (`remote`, `message`), `copy` (`name`, `remote`, `state`), `stale` (`name`, `days`), `not_verified` (`days`), `not_encrypted`, `no_recovery_key`, `no_remote`, `audit_trimmed` (`first`), `audit_broken` (`message`).
 
 ## 5. Sayfalarda, JSON API'de ve CLI'da
 

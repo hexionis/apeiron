@@ -60,6 +60,13 @@ pub struct ComplianceReport {
     pub verify: Option<VerifyReport>,
     /// Every remote, and with `remotes` whether it answered.
     pub remotes: Vec<RemoteFacts>,
+    /// The repository's own policy (REPORTS.md §3.2).
+    #[serde(default)]
+    pub policy: crate::Policy,
+    /// When the data was last verified whole without damage, in Unix
+    /// seconds; from the operation log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verified: Option<u64>,
     /// FindingKind needs attention, most serious first.
     pub findings: Vec<Finding>,
 }
@@ -88,6 +95,10 @@ pub struct RefFacts {
     /// Days a retention rule keeps it, if one does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_days: Option<u32>,
+    /// Days without a new snapshot after which it is stale: the policy's
+    /// rule for it, or else the report's setting; 0 for never.
+    #[serde(default)]
+    pub stale_days: u32,
     pub stale: bool,
     /// Its state on each remote, with `remotes`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -162,6 +173,11 @@ pub enum FindingKind {
         name: String,
         days: u32,
     },
+    /// The policy asks for a verification every `days` days, and the last
+    /// one without damage is older, or there was none.
+    NotVerified {
+        days: u32,
+    },
     NotEncrypted,
     NoRecoveryKey,
     NoRemote,
@@ -209,6 +225,12 @@ impl Finding {
             FindingKind::Stale { name, days } => (
                 Level::Warning,
                 format!("{name} has had no new snapshot for more than {days} days"),
+            ),
+            FindingKind::NotVerified { days } => (
+                Level::Warning,
+                format!(
+                    "the data has not been verified whole in the last {days} days, as the policy asks; run `apeiron verify`"
+                ),
             ),
             FindingKind::NotEncrypted => {
                 (Level::Warning, "the repository is not encrypted".to_owned())
@@ -284,6 +306,7 @@ pub(crate) fn make(
     };
     let retention = repo.retention()?;
     let holds = repo.legal_holds()?;
+    let policy = repo.policy()?;
     let mut findings = Vec::new();
     let mut find = |kind: FindingKind| findings.push(Finding::new(kind));
 
@@ -304,14 +327,17 @@ pub(crate) fn make(
             start = page.next;
         }
         let time_of = newest.unwrap_or(time);
-        let stale = request.stale_days > 0
-            && time.seconds - time_of.seconds > i64::from(request.stale_days) * SECONDS_PER_DAY;
+        // A rule of the policy counts over the report's own setting.
+        let stale_days = policy.fresh_days(&r.name).unwrap_or(request.stale_days);
+        let stale = stale_days > 0
+            && time.seconds - time_of.seconds > i64::from(stale_days) * SECONDS_PER_DAY;
         refs.push(RefFacts {
             retention_days: retention
                 .iter()
                 .filter(|rule| rule.matches(&r.name))
                 .map(|rule| rule.days)
                 .max(),
+            stale_days,
             name: r.name,
             snapshot: r.snapshot,
             time: time_of,
@@ -323,7 +349,9 @@ pub(crate) fn make(
 
     let verify = if request.verify {
         ctl.update(|p| p.phase = Phase::Verifying);
-        let report = repo.view()?.verify()?;
+        let report = repo.view()?.verify();
+        repo.record_verify(&report);
+        let report = report?;
         if !report.is_ok() {
             find(FindingKind::Damaged {
                 files: report.damaged_files.len(),
@@ -374,8 +402,21 @@ pub(crate) fn make(
     for r in refs.iter().filter(|r| r.stale) {
         find(FindingKind::Stale {
             name: r.name.clone(),
-            days: request.stale_days,
+            days: r.stale_days,
         });
+    }
+    let last_verified = repo
+        .operations(None)?
+        .into_iter()
+        .find(|o| o.op == "verify" && o.outcome == core::oplog::Outcome::Ok)
+        .map(|o| o.time);
+    if let Some(days) = policy.verify_days {
+        let fresh = last_verified.is_some_and(|t| {
+            time.seconds - i64::try_from(t).unwrap_or(0) <= i64::from(days) * SECONDS_PER_DAY
+        });
+        if !fresh {
+            find(FindingKind::NotVerified { days });
+        }
     }
     if !repository.encrypted {
         find(FindingKind::NotEncrypted);
@@ -395,6 +436,8 @@ pub(crate) fn make(
         holds,
         verify,
         remotes,
+        policy,
+        last_verified,
         findings,
     })
 }

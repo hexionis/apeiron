@@ -102,14 +102,27 @@ With `--standard nis2` the same facts appear under the cybersecurity risk-manage
 | Art. 21(2)(i) Access control policies | A.5.15 |
 | Art. 21(2)(j) Multi-factor authentication | A.5.17 |
 
+### 3.2 The repository's policy
+
+A repository keeps a policy of its own, in the ref `apeiron/policy`, so every copy and every report reads the same rules, whoever makes the report:
+
+```bash
+apeiron policy verify 30            # verified whole at least every 30 days
+apeiron policy fresh 'backup/*' 1   # a new backup every day
+apeiron policy fresh 'folder/*' 2   # every synced folder synced within two days
+apeiron policy                      # shows the rules
+```
+
+A `fresh` rule sets the days after which a ref is stale, over `--stale-days`; when several cover a ref, the strictest counts, and `0` removes a rule. Sync rounds write the `folder/…` refs (SYNC.md §3), so a rule on them asks that synced folders keep syncing. A `verify` rule makes a finding when the last full verification without damage, `apeiron verify` or `report --verify` on any copy that writes this repository's operation log (FORMAT.md §9.5), is older than its days, or when there was none. The section *Repository* shows the rules and the last verification; in JSON they are `policy` and `last_verified`. `policy` and `set_policy` are the same for programs (API.md §8.3).
+
 ## 4. Findings
 
 | Level | When |
 | --- | --- |
 | Problem | `--verify` found damaged data; damaged files were found when the repository was opened; a remote did not answer; a ref is behind, missing or different on a remote; the audit log is not whole |
-| Warning | A ref is stale; the repository is not encrypted; it is encrypted without a recovery key; it has no remote, so every backup exists in one place only; the audit log's oldest parts were removed (AUDIT.md §3) |
+| Warning | A ref is stale; the data was not verified as often as the policy asks (§3.2); the repository is not encrypted; it is encrypted without a recovery key; it has no remote, so every backup exists in one place only; the audit log's oldest parts were removed (AUDIT.md §3) |
 
-In JSON each finding has `level`, an English `text`, and a `code` with its facts, so a program or a page can say it in another language: `damaged` (`files`, `objects`), `damaged_on_open` (`files`), `remote_down` (`remote`, `message`), `copy` (`name`, `remote`, `state`), `stale` (`name`, `days`), `not_encrypted`, `no_recovery_key`, `no_remote`, `audit_trimmed` (`first`), `audit_broken` (`message`).
+In JSON each finding has `level`, an English `text`, and a `code` with its facts, so a program or a page can say it in another language: `damaged` (`files`, `objects`), `damaged_on_open` (`files`), `remote_down` (`remote`, `message`), `copy` (`name`, `remote`, `state`), `stale` (`name`, `days`), `not_verified` (`days`), `not_encrypted`, `no_recovery_key`, `no_remote`, `audit_trimmed` (`first`), `audit_broken` (`message`).
 
 ## 5. In the pages, the JSON API and the CLI
 

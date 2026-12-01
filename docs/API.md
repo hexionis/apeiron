@@ -168,6 +168,7 @@ Every operation takes one plain request value and returns one plain result value
 | `export` | snapshot, output file, format (`tar`, `zip` or `7z`; from the extension when absent), optional path, `split` size of parts | `ExportReport`: counts, `parts` when split, warnings | Yes |
 | `import_archive` | archive file, ref name, format (`tar`, `tar.gz`, `zip`, `7z` or `rar`; from the name when absent), message, author, host | `ImportReport`: snapshot, parent, counts of files, folders and links, bytes, bytes newly stored, entries left out as warnings ([CLI.md](CLI.md) §4.2) | Yes |
 | `verify` | — | `VerifyReport`: objects checked, damaged files and objects | Yes |
+| `policy`, `set_policy` | —; the whole `Policy` | `Policy`: `verify_days`, and `fresh` rules of `refs` and `days` ([REPORTS.md](REPORTS.md) §3.2) | No |
 | `restore_test` | snapshot, bytes to restore (default 100 MiB) | `RestoreTestReport`: files and bytes restored and checked, damaged files | Yes |
 | `log` | start snapshot, maximum count, optional text the message, author, host or metadata must hold (ignoring case; the count then counts matches) | `LogPage`: snapshots, newest first, and where the next page starts | No |
 | `list` | snapshot, path | `Vec<EntryInfo>`: name, kind, size, mode, mtime | No |

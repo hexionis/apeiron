@@ -168,6 +168,7 @@ Her işlem tek bir düz istek değeri alır ve tek bir düz sonuç değeri dönd
 | `export` (`split`: parça boyutu; sonuçta bölündüyse `parts`) | snapshot, çıktı dosyası, biçim (`tar`, `zip` ya da `7z`; verilmezse uzantıdan), isteğe bağlı yol | `ExportReport`: sayılar, uyarılar | Evet |
 | `import_archive` | arşiv dosyası, ref adı, format (`tar`, `tar.gz`, `zip`, `7z` ya da `rar`; yoksa addan), ileti, yazar, ana makine | `ImportReport`: snapshot, ebeveyn, dosya, klasör ve bağlantı sayıları, baytlar, yeni saklanan baytlar, uyarı olarak dışarıda kalanlar ([CLI.tr.md](CLI.tr.md) §4.2) | Evet |
 | `verify` | — | `VerifyReport`: denetlenen nesneler, bozuk dosyalar ve nesneler | Evet |
+| `policy`, `set_policy` | —; bütün `Policy` | `Policy`: `verify_days` ve `refs` ile `days`'ten oluşan `fresh` kuralları ([REPORTS.tr.md](REPORTS.tr.md) §3.2) | Hayır |
 | `restore_test` | snapshot, geri yüklenecek bayt (varsayılan 100 MiB) | `RestoreTestReport`: geri yüklenip denetlenen dosyalar ve baytlar, bozuk dosyalar | Evet |
 | `log` | başlangıç snapshot'ı, en fazla sayı, isteğe bağlı olarak mesajın, yazarın, makinenin ya da üst verinin içermesi gereken metin (büyük-küçük harf ayrılmaz; sayı o zaman eşleşenleri sayar) | `LogPage`: en yeniden başlayan snapshot'lar ve sonraki sayfanın başladığı yer | Hayır |
 | `list` | snapshot, yol | `Vec<EntryInfo>`: ad, tür, boyut, izinler, değişiklik zamanı | Hayır |

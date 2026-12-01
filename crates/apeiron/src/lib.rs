@@ -12,6 +12,7 @@ mod file_reader;
 mod job;
 pub mod json;
 mod plugins;
+mod policy;
 mod repo;
 mod report;
 mod review;
@@ -68,6 +69,7 @@ pub use plugins::{
     add_plugin, add_plugin_allowing, install_plugin, plugin_dir, plugin_index, plugin_settings,
     plugins, remove_plugin, store_plugins,
 };
+pub use policy::{FreshRule, POLICY_REF, Policy};
 pub use repo::Repository;
 pub use report::{
     ComplianceReport, CopyKind, CopyState, Finding, FindingKind, Level, RefFacts, RemoteFacts,

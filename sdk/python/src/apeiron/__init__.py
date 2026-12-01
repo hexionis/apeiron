@@ -669,6 +669,14 @@ class Repository:
     ) -> dict:
         return self.call("merge_review", id=id, message=message, author=author)
 
+    def policy(self) -> Record:
+        return self.call("policy")
+
+    def set_policy(self, verify_days: Optional[int] = None, fresh: Optional[list] = None) -> Record:
+        """Replaces the repository's policy; `fresh` is a list of
+        `{"refs": ..., "days": ...}`."""
+        return self.call("set_policy", verify_days=verify_days, fresh=fresh or [])
+
     def review_rules(self) -> list:
         return self.call("review_rules")
 

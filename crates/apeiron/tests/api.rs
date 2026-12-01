@@ -1085,3 +1085,61 @@ fn listings_and_search_results_come_in_pages() {
         all.hits.into_iter().map(|h| h.path).collect::<Vec<_>>()
     );
 }
+
+/// The repository's policy makes a report ask for a verification and for
+/// fresh snapshots of the refs it names (REPORTS.md §3.2).
+#[test]
+fn a_report_checks_the_repository_policy() {
+    use apeiron::{FreshRule, Policy, ReportRequest};
+    let s = setup();
+    backup(&s, "first");
+    let codes = |s: &Setup| -> Vec<String> {
+        let report = s
+            .repo
+            .report(ReportRequest::default())
+            .unwrap()
+            .wait()
+            .unwrap();
+        report
+            .findings
+            .iter()
+            .map(|f| {
+                serde_json::to_value(&f.kind).unwrap()["code"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    };
+    assert!(!codes(&s).contains(&"not_verified".to_owned()));
+    let policy = Policy {
+        verify_days: Some(7),
+        fresh: vec![FreshRule {
+            refs: "ma*".to_owned(),
+            days: 1,
+        }],
+    };
+    s.repo.set_policy(&policy).unwrap();
+    assert_eq!(s.repo.policy().unwrap(), policy);
+    assert!(codes(&s).contains(&"not_verified".to_owned()));
+    s.repo.verify().unwrap().wait().unwrap();
+    assert!(!codes(&s).contains(&"not_verified".to_owned()));
+    let report = s
+        .repo
+        .report(ReportRequest::default())
+        .unwrap()
+        .wait()
+        .unwrap();
+    let main = report.refs.iter().find(|r| r.name == "main").unwrap();
+    assert_eq!(main.stale_days, 1);
+    assert!(report.last_verified.is_some());
+
+    let bad = Policy {
+        verify_days: Some(0),
+        fresh: Vec::new(),
+    };
+    assert_eq!(
+        s.repo.set_policy(&bad).unwrap_err().kind,
+        ErrorKind::InvalidInput
+    );
+}

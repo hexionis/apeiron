@@ -562,6 +562,12 @@ enum Command {
         #[command(subcommand)]
         command: PeerCommand,
     },
+    /// Show or set what the repository asks of itself: how often it is
+    /// verified and how often refs get a new snapshot (docs/REPORTS.md)
+    Policy {
+        #[command(subcommand)]
+        command: Option<PolicyCommand>,
+    },
     /// Run scheduled jobs: backups, pushes, checks and restore tests
     Daemon {
         #[command(subcommand)]
@@ -800,6 +806,20 @@ enum HoldCommand {
         id: String,
         #[arg(long)]
         reason: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicyCommand {
+    /// Ask for the data to be verified whole at least every this many days;
+    /// 0 removes the rule
+    Verify { days: u32 },
+    /// Ask for refs to get a new snapshot at least every this many days;
+    /// 0 removes the rule
+    Fresh {
+        /// A ref, or the start of names followed by *, such as folder/*
+        refs: String,
+        days: u32,
     },
 }
 
@@ -2049,6 +2069,25 @@ fn print_report(full: &FullReport) {
             v.damaged_objects.len()
         ),
         None => say!("| Verified | not in this report; add `--verify` |"),
+    }
+    if let Some(t) = r.last_verified {
+        say!(
+            "| Last verified whole | {} |",
+            format::time(&apeiron::Time {
+                seconds: i64::try_from(t).unwrap_or(i64::MAX),
+                nanos: 0,
+            })
+        );
+    }
+    if let Some(d) = r.policy.verify_days {
+        say!("| Policy: verify | at least every {d} days |");
+    }
+    for rule in &r.policy.fresh {
+        say!(
+            "| Policy: new snapshots of {} | at least every {} days |",
+            rule.refs,
+            rule.days
+        );
     }
     say!("");
     say!("## Backups");
@@ -3858,6 +3897,38 @@ fn run(cli: Cli, out: &Output) -> Result<u8, Failure> {
                     None => say!(
                         "No device serves this repository here; run `apeiron peer serve` on one"
                     ),
+                }
+            });
+            Ok(0)
+        }
+        Command::Policy { command } => {
+            let repo = open(cli.repo, password_file)?;
+            let mut policy = repo.policy()?;
+            match command {
+                None => {}
+                Some(PolicyCommand::Verify { days }) => {
+                    policy.verify_days = (days > 0).then_some(days);
+                    policy = repo.set_policy(&policy)?;
+                }
+                Some(PolicyCommand::Fresh { refs, days }) => {
+                    policy.fresh.retain(|r| r.refs != refs);
+                    if days > 0 {
+                        policy.fresh.push(apeiron::FreshRule { refs, days });
+                    }
+                    policy = repo.set_policy(&policy)?;
+                }
+            }
+            out.result(&policy, |p| {
+                match p.verify_days {
+                    Some(d) => say!("verified whole at least every {d} days"),
+                    None => say!("no rule for verifying"),
+                }
+                for r in &p.fresh {
+                    say!(
+                        "{:<24}  a new snapshot at least every {} days",
+                        r.refs,
+                        r.days
+                    );
                 }
             });
             Ok(0)

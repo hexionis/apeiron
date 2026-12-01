@@ -376,7 +376,7 @@ Fields are separated by a single space and the line ends with `\n`. `check` is t
 
 ### 9.5 Operation log (`oplog`)
 
-Every operation that can change the repository appends a line when it ends, whether it succeeded or not: creating the repository, backups, imports, sync and switch rounds, Git imports and pushes, uploads, ref changes, merges, keys, retention rules, legal holds, remotes, push and pull, repair, prune and garbage collection. Reading, restoring, exporting and dry runs add nothing. A copy made by clone starts its own log with a `clone` line; push and pull do not copy the log.
+Every operation that can change the repository appends a line when it ends, whether it succeeded or not: creating the repository, backups, imports, sync and switch rounds, Git imports and pushes, uploads, ref changes, merges, keys, retention rules, legal holds, remotes, push and pull, repair, prune and garbage collection. Full verifications add one too, `verify`, whose outcome is `failed` when damage was found, so a later report can tell when the data was last checked whole (REPORTS.md §3.2). Other reading, restoring, exporting and dry runs add nothing. A copy made by clone starts its own log with a `clone` line; push and pull do not copy the log.
 
 ```text
 <unix seconds> <op> <outcome: ok|failed|cancelled> <user | -> <detail | -> <check>

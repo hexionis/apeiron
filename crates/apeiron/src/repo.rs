@@ -203,6 +203,17 @@ impl Repository {
 
     /// Records an operation that may have changed the repository and
     /// returns its result; a dry run is not recorded.
+    /// Records a full verification in the operation log, as failed when
+    /// it found damage (FORMAT.md §9.5).
+    pub(crate) fn record_verify(&self, report: &core::Result<core::VerifyReport>) {
+        let result = match report {
+            Ok(r) if r.is_ok() => Ok(()),
+            Ok(_) => Err(Error::new(ErrorKind::Corrupt, "damage found")),
+            Err(e) => Err(Error::new(ErrorKind::Internal, e.to_string())),
+        };
+        record(self.path(), "verify", None, &result);
+    }
+
     pub(crate) fn recorded<T>(
         &self,
         op: &str,
@@ -808,7 +819,9 @@ impl Repository {
         let repo = self.clone();
         Job::spawn("verify", move |ctl| {
             ctl.update(|p| p.phase = crate::Phase::Verifying);
-            let report = repo.view()?.verify()?;
+            let report = repo.view()?.verify();
+            repo.record_verify(&report);
+            let report = report?;
             ctl.update(|p| p.phase = crate::Phase::Done);
             Ok(report)
         })

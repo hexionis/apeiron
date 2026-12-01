@@ -376,7 +376,7 @@ Alanlar tek boşlukla ayrılır, satır `\n` ile biter. `check`, satırın `chec
 
 ### 9.5 İşlem günlüğü (`oplog`)
 
-Depoyu değiştirebilen her işlem, bittiğinde, başarılı olsun olmasın bir satır ekler: depoyu oluşturmak, yedekler, içe aktarmalar, senkron ve geçiş turları, Git içe aktarma ve push'ları, yüklemeler, ref değişiklikleri, birleştirmeler, anahtarlar, saklama kuralları, yasal saklama kilitleri, uzak depolar, push ve pull, onarım, budama ve çöp toplama. Okuma, geri yükleme, dışa aktarma ve deneme çalıştırmaları bir şey eklemez. Clone ile yapılan bir kopya kendi günlüğüne bir `clone` satırıyla başlar; push ve pull günlüğü kopyalamaz.
+Depoyu değiştirebilen her işlem, bittiğinde, başarılı olsun olmasın bir satır ekler: depoyu oluşturmak, yedekler, içe aktarmalar, senkron ve geçiş turları, Git içe aktarma ve push'ları, yüklemeler, ref değişiklikleri, birleştirmeler, anahtarlar, saklama kuralları, yasal saklama kilitleri, uzak depolar, push ve pull, onarım, budama ve çöp toplama. Tam doğrulamalar da bir satır ekler, `verify`; hasar bulunduysa sonucu `failed` olur, böylece sonraki bir rapor verinin en son ne zaman bütünüyle denetlendiğini bilir (REPORTS.tr.md §3.2). Diğer okuma, geri yükleme, dışa aktarma ve deneme çalıştırmaları bir şey eklemez. Clone ile yapılan bir kopya kendi günlüğüne bir `clone` satırıyla başlar; push ve pull günlüğü kopyalamaz.
 
 ```text
 <unix saniye> <işlem> <sonuç: ok|failed|cancelled> <kullanıcı | -> <ayrıntı | -> <check>

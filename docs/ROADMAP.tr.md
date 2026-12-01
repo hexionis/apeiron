@@ -169,7 +169,7 @@ Proje sahibi 2026-12-01'de belgelerin sonraya bıraktığı işlerin bu sırayla
 | 13 | Raporlarda NIS2 ([REPORTS.tr.md](REPORTS.tr.md) §6) | Tamamlandı |
 | 14 | XML birleştiren bir eklenti ([TEXT.tr.md](TEXT.tr.md) §5) | Tamamlandı, metin eklentisinde |
 | 15 | Ağaçların ve arama sonuçlarının sayfa sayfa dönmesi ([API.tr.md](API.tr.md) §4) | Tamamlandı |
-| 16 | Senkron ve doğrulama kurallarının politika olması ([ARCHITECTURE.tr.md](ARCHITECTURE.tr.md)) | Bekliyor |
+| 16 | Senkron ve doğrulama kurallarının politika olması ([ARCHITECTURE.tr.md](ARCHITECTURE.tr.md)) | Tamamlandı |
 | 17 | Dışa aktarıcı eklentiler ve tür sürücülerinde önizleme ([ARCHITECTURE.tr.md](ARCHITECTURE.tr.md)) | Bekliyor |
 | 18 | Yazılı bir sürümleme politikası ([API.tr.md](API.tr.md) §6) | Bekliyor |
 | 19 | Bayt bayt aynı `apeiron` ikilisi (§9, `0.6.0`) | Bekliyor |

@@ -454,6 +454,20 @@
           },
           "type": "array"
         },
+        "last_verified": {
+          "description": "When the data was last verified whole without damage, in Unix\nseconds; from the operation log.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "policy": {
+          "$ref": "#/$defs/Policy",
+          "default": {},
+          "description": "The repository's own policy (REPORTS.md §3.2)."
+        },
         "refs": {
           "items": {
             "$ref": "#/$defs/RefFacts"
@@ -1120,6 +1134,25 @@
           "type": "object"
         },
         {
+          "description": "The policy asks for a verification every `days` days, and the last\none without damage is older, or there was none.",
+          "properties": {
+            "code": {
+              "const": "not_verified",
+              "type": "string"
+            },
+            "days": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "code",
+            "days"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "code": {
               "const": "not_encrypted",
@@ -1214,6 +1247,25 @@
       },
       "required": [
         "folder"
+      ],
+      "type": "object"
+    },
+    "FreshRule": {
+      "description": "Refs that must get a new snapshot at least every `days` days.",
+      "properties": {
+        "days": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "refs": {
+          "description": "A ref name, or the start of names followed by `*`, such as\n`folder/*` for every synced folder.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "refs",
+        "days"
       ],
       "type": "object"
     },
@@ -2418,6 +2470,28 @@
       ],
       "type": "object"
     },
+    "Policy": {
+      "description": "What a repository asks of itself.",
+      "properties": {
+        "fresh": {
+          "description": "Refs that must get a new snapshot at least every so many days.",
+          "items": {
+            "$ref": "#/$defs/FreshRule"
+          },
+          "type": "array"
+        },
+        "verify_days": {
+          "description": "The data must be verified whole at least every this many days.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "Progress": {
       "description": "A copy of the progress of a long operation.",
       "properties": {
@@ -2637,6 +2711,13 @@
         },
         "stale": {
           "type": "boolean"
+        },
+        "stale_days": {
+          "default": 0,
+          "description": "Days without a new snapshot after which it is stale: the policy's\nrule for it, or else the report's setting; 0 for never.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
         },
         "time": {
           "$ref": "#/$defs/Time",
@@ -4952,6 +5033,15 @@
         "type": "array"
       }
     },
+    "policy": {
+      "long": false,
+      "request": {
+        "$ref": "#/$defs/NoRequest"
+      },
+      "result": {
+        "$ref": "#/$defs/Policy"
+      }
+    },
     "prune": {
       "long": false,
       "request": {
@@ -5208,6 +5298,15 @@
       },
       "result": {
         "$ref": "#/$defs/SearchOutcome"
+      }
+    },
+    "set_policy": {
+      "long": false,
+      "request": {
+        "$ref": "#/$defs/Policy"
+      },
+      "result": {
+        "$ref": "#/$defs/Policy"
       }
     },
     "store_plugins": {
