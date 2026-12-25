@@ -35,7 +35,7 @@ On a computer without a screen, `apeiron-desktop` says so and names `apeiron tui
 | Overview | The backups: each ref with the folder it came from and when it was last taken; buttons for its versions and to back it up again | Done |
 | Back up | Chooses a folder and backs it up as `backup/<folder name>`, or into the ref of an earlier backup of the same folder; the folder is kept in the snapshot's `meta` as `source`; shows progress and can be cancelled | Done |
 | History | The snapshots of a backup, newest first, with time and note; buttons to look inside, compare and restore | Done |
-| Browse | The folders and files inside a snapshot | Done |
+| Browse | The folders and files inside a snapshot; what an installed plugin previews of a file | Done |
 | Restore | A whole snapshot or one file or folder in it, into a new or empty folder; progress and result | Done |
 | Compare | What changed between a snapshot and the one before it, with the changed lines and words of text files when the text plugin is installed (TEXT.md §3) | Done |
 | Verify | Checks the whole repository and says in plain words whether it is healthy | Done |

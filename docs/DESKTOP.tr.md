@@ -35,7 +35,7 @@ Ekranı olmayan bir bilgisayarda `apeiron-desktop` bunu söyler ve aynı ekranla
 | Genel bakış | Yedekler: her ref, geldiği klasör ve en son ne zaman alındığıyla; sürümleri ve yeniden yedeklemek için düğmeler | Tamamlandı |
 | Yedekle | Bir klasör seçer ve onu `backup/<klasör adı>` olarak ya da aynı klasörün önceki bir yedeğinin ref'ine yedekler; klasör, snapshot'ın `meta` alanında `source` olarak tutulur; ilerlemeyi gösterir ve iptal edilebilir | Tamamlandı |
 | Geçmiş | Bir yedeğin snapshot'ları, en yeniden başlayarak, zaman ve notla; içine bakmak, karşılaştırmak ve geri yüklemek için düğmeler | Tamamlandı |
-| Göz at | Bir snapshot'ın içindeki klasörler ve dosyalar | Tamamlandı |
+| Göz at | Bir snapshot'ın içindeki klasörler ve dosyalar; kurulu bir eklentinin bir dosya için gösterdiği önizleme | Tamamlandı |
 | Geri yükle | Bir snapshot'ın tamamını ya da içindeki bir dosyayı veya klasörü yeni ya da boş bir klasöre; ilerleme ve sonuç | Tamamlandı |
 | Karşılaştır | Bir snapshot ile bir öncekinin arasında ne değiştiği; metin eklentisi kuruluysa metin dosyalarının değişen satır ve sözcükleriyle (TEXT.tr.md §3) | Tamamlandı |
 | Denetle | Tüm depoyu denetler ve sağlam olup olmadığını sade sözcüklerle söyler | Tamamlandı |

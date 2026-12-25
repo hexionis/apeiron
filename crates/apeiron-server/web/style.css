@@ -156,6 +156,8 @@ pre.diff mark { color: inherit; border-radius: 2px; }
 pre.diff .add mark { background: var(--add-word); }
 pre.diff .del mark { background: var(--del-word); }
 pre.diff .hunk { color: var(--muted); }
+pre.preview { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+img.preview { display: block; max-width: 100%; height: auto; }
 
 dialog {
   width: min(560px, 92vw);

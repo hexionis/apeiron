@@ -50,6 +50,7 @@ const CALLS: &[&str] = &[
     "list",
     "diff",
     "diff_text",
+    "preview",
     "refs",
     "reflog",
     "retention",

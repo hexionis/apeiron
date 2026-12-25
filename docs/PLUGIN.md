@@ -32,12 +32,13 @@ A plugin is a WebAssembly component (the component model) that exports the inter
 
 The version in the package name is the plugin API version, separate from the API of the program (VISION.md). A plugin built for another version does not match the interface and is refused when it is added.
 
-A plugin is one of three kinds, by the interface it exports; `plugin add` tries them in this order and `plugin list` names the kind. The importer and the hook came later, in the same version 0.2, without changing the type driver, so plugins made before still fit.
+A plugin is one of five kinds, by the interface it exports; `plugin add` finds out which and `plugin list` names it. The kinds after the type driver, and its previews (§2.5), came later in the same version 0.2 without changing the type driver, so plugins made before still fit.
 
 | Kind | Interface | What it is for |
 | --- | --- | --- |
-| Type driver | `type-driver` | Merging, showing differences and reading the text of the files it knows (§4) |
+| Type driver | `type-driver` | Merging, showing differences, reading the text and, if it also exports `previewer`, previewing the files it knows (§4, §2.5) |
 | Importer | `importer` | Reading archive formats Apeiron does not know for `apeiron import` (§2.1) |
+| Exporter | `exporter` | Writing archive formats Apeiron does not know for `apeiron export` (§2.4) |
 | Hook | `hook` | Looking at a backup before its ref moves, and stopping it, or telling another service after it (§2.2) |
 | Storage backend | `storage` | Keeping repository copies where Apeiron cannot reach by itself (§2.3) |
 
@@ -75,6 +76,21 @@ A storage backend keeps repository copies where Apeiron cannot reach by itself, 
 
 It is used as the remote `plugin://<name>/<settings>`, such as `apeiron remote add cloud 'plugin://example-cloud/bucket=photos'`: every call gets the text after the name. Only an encrypted repository can use it, as for every remote that leaves the computer. A call may take ten minutes, enough for a pack on a slow line; the other limits are those of §3.
 
+### 2.4 Exporters
+
+`describe()` gives the name, version, description, the file name patterns of the archives it writes, such as `*.mbox`, and the permissions it asks for. `write(files)` gets the files, each a `/`-separated path and its content, and returns the archive, or an error message.
+
+`apeiron export <snapshot> <file>` uses the first exporter, by name, whose pattern matches the file's name when the name is not one of tar, zip and 7z and no `--format` is given (CLI.md §3). The files may hold at most 64 MiB in all. A plugin is given only files: links are left out with a warning, and empty folders, permissions and times are not in the archive. A file already there is never written over. The result names the plugin in `plugin`.
+
+### 2.5 Previews
+
+A type driver may also export the interface `previewer`: something to look at instead of the file itself. `patterns()` names the files it previews, and `preview(content)` returns text, an image, `none` when the file holds nothing to show, or an error message.
+
+1. `apeiron preview <snapshot> <path>` prints the text, or writes the preview into a new file with `--output`; the operation `preview` (API.md §8.3) gives it to programs. In the pages, choosing a file's name shows its preview; the terminal interface shows text and says when the preview is an image.
+2. The first plugin, by name, whose preview pattern matches the file's name is asked. The file may be at most 64 MiB and the preview 16 MiB.
+3. An image must be PNG, JPEG, WebP or GIF, which Apeiron checks by its first bytes; anything else is refused. A page therefore never shows a document from a plugin that could run a script. Control characters other than line breaks and tabs are taken out of text, so that it cannot command a terminal.
+4. The documents plugin (SEARCH.md §3) previews PDF and office files as the first 64 KiB of their text. A plugin installed before it could preview is installed again to do so.
+
 ## 3. The sandbox
 
 ```mermaid
@@ -99,7 +115,7 @@ flowchart LR
 
 The only permission is `net:<host>` or `net:<host>:<port>`, such as `net:hooks.example.com`.
 
-1. A plugin names the hosts it must reach in `describe()`. `apeiron plugin add <file> --allow net:<host>` (and `plugin install`) installs it only if every one of them is allowed on the command line, and keeps them in its description as `granted`; otherwise it says which `--allow` it needs and installs nothing. Type drivers and importers may not ask at all.
+1. A plugin names the hosts it must reach in `describe()`. `apeiron plugin add <file> --allow net:<host>` (and `plugin install`) installs it only if every one of them is allowed on the command line, and keeps them in its description as `granted`; otherwise it says which `--allow` it needs and installs nothing. Type drivers, importers and exporters may not ask at all.
 2. The plugin reaches the network through WASI HTTP. Every request is checked: its host must be granted, and it must use HTTPS, except to this computer (`localhost`, `127.0.0.1`, `[::1]`). Anything else is refused as `HTTP request denied`, which the plugin sees as an error.
 3. It gets no sockets, files, variables or arguments, as before. `plugin list` and `plugin add` show what a plugin may reach.
 
@@ -141,7 +157,7 @@ The SHA-256 makes sure the file is the one the index lists, not that the index i
 
 | Crate | Role | Status |
 | --- | --- | --- |
-| `apeiron-plugin` | The plugin host on Wasmtime: install, list, remove, merge calls, importers, hooks and the store | Done |
-| `apeiron-services` | Asks a type driver before making a conflict copy; runs hooks before and after a backup, an import or a merge moves its ref, and importers in `import` | Done |
-| `apeiron` | Plugin operations and plugins in `merge` and `sync` (API.md §8.3) | Done |
-| `apeiron-cli` | `apeiron plugin` | Done |
+| `apeiron-plugin` | The plugin host on Wasmtime: install, list, remove, merge calls, previews, importers, exporters, hooks and the store | Done |
+| `apeiron-services` | Asks a type driver before making a conflict copy; runs hooks before and after a backup, an import or a merge moves its ref, importers in `import` and exporters in `export` | Done |
+| `apeiron` | Plugin operations, `preview`, and plugins in `merge` and `sync` (API.md §8.3) | Done |
+| `apeiron-cli` | `apeiron plugin`, `apeiron preview` | Done |

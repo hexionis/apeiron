@@ -25,7 +25,7 @@ Every screen of the desktop interface is here, with the same words.
 | Overview | The backups, each with its folder and the time of its newest version | Done |
 | Back up | A folder into `backup/<folder name>` or a name the user gives, with a note, progress and cancel | Done |
 | History | The versions of a backup, newest first | Done |
-| Browse | The folders and files inside a version | Done |
+| Browse | The folders and files inside a version; what an installed plugin previews of a file | Done |
 | Restore | A version, or one file or folder in it, into a new folder | Done |
 | Compare | What changed against the version before, with the changed lines of text files | Done |
 | Verify | Checks the whole repository | Done |

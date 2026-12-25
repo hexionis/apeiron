@@ -14,8 +14,8 @@ use std::thread;
 use std::time::Duration;
 
 use apeiron_services::{
-    ArchiveReader, ChangeKind, ContentMerger, HookChange, Hooks, Merged, ReadFiles, TextExtractor,
-    Verdict, name_matches,
+    ArchiveReader, ArchiveWriter, ChangeKind, ContentMerger, HookChange, Hooks, Merged, ReadFiles,
+    TextExtractor, Verdict, name_matches,
 };
 use serde::{Deserialize, Serialize};
 use wasmtime::component::{Component, Linker, ResourceTable};
@@ -36,6 +36,14 @@ mod importer {
     wasmtime::component::bindgen!({ path: "wit", world: "importer-plugin" });
 }
 
+mod exporter {
+    wasmtime::component::bindgen!({ path: "wit", world: "exporter-plugin" });
+}
+
+mod previewer {
+    wasmtime::component::bindgen!({ path: "wit", world: "previewer-plugin" });
+}
+
 mod hook {
     wasmtime::component::bindgen!({ path: "wit", world: "hook-plugin" });
 }
@@ -50,8 +58,10 @@ mod plugin_store;
 pub use plugin_store::PluginStore;
 
 use bindings::TypeDriverPlugin;
+use exporter::ExporterPlugin;
 use hook::HookPlugin;
 use importer::ImporterPlugin;
+use previewer::PreviewerPlugin;
 use storage::StoragePlugin;
 
 /// The longest a call may run (PLUGIN.md §3).
@@ -88,6 +98,42 @@ fn io_at(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
     }
 }
 
+/// The interface a type driver exports to preview files.
+const PREVIEWER: &str = "apeiron:plugin/previewer@0.2.0";
+/// The largest preview taken from a plugin.
+const PREVIEW_LIMIT: usize = 16 << 20;
+
+/// What a plugin shows of a file (PLUGIN.md §2.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilePreview {
+    pub plugin: String,
+    pub content: PreviewContent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewContent {
+    Text(String),
+    Image {
+        media_type: &'static str,
+        data: Vec<u8>,
+    },
+}
+
+/// The media type of an image, by its first bytes.
+fn image_type(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if data.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 /// What a plugin does (PLUGIN.md §2).
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
@@ -99,6 +145,8 @@ pub enum Kind {
     TypeDriver,
     /// Reads archive formats for `apeiron import`.
     Importer,
+    /// Writes archive formats for `apeiron export`.
+    Exporter,
     /// Looks at operations before they take effect and may stop them, or
     /// tells another service after them.
     Hook,
@@ -117,11 +165,14 @@ pub struct PluginInfo {
     #[serde(default)]
     pub kind: Kind,
     /// For a type driver, the files it merges; for an importer, the
-    /// archives it reads.
+    /// archives it reads; for an exporter, those it writes.
     pub patterns: Vec<String>,
     /// The files `extract-text` reads, for search; none for most plugins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_patterns: Vec<String>,
+    /// The files it previews (PLUGIN.md §2.5); none for most plugins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preview_patterns: Vec<String>,
     /// For a hook, the events it is called for, such as `backup`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<String>,
@@ -166,6 +217,7 @@ impl From<bindings::exports::apeiron::plugin::type_driver::Info> for PluginInfo 
             kind: Kind::TypeDriver,
             patterns: i.patterns,
             text_patterns: i.text_patterns,
+            preview_patterns: Vec::new(),
             events: Vec::new(),
             permissions: i.permissions,
             granted: Vec::new(),
@@ -182,6 +234,24 @@ impl From<importer::exports::apeiron::plugin::importer::Info> for PluginInfo {
             kind: Kind::Importer,
             patterns: i.patterns,
             text_patterns: Vec::new(),
+            preview_patterns: Vec::new(),
+            events: Vec::new(),
+            permissions: i.permissions,
+            granted: Vec::new(),
+        }
+    }
+}
+
+impl From<exporter::exports::apeiron::plugin::exporter::Info> for PluginInfo {
+    fn from(i: exporter::exports::apeiron::plugin::exporter::Info) -> Self {
+        PluginInfo {
+            name: i.name,
+            version: i.version,
+            description: i.description,
+            kind: Kind::Exporter,
+            patterns: i.patterns,
+            text_patterns: Vec::new(),
+            preview_patterns: Vec::new(),
             events: Vec::new(),
             permissions: i.permissions,
             granted: Vec::new(),
@@ -198,6 +268,7 @@ impl From<hook::exports::apeiron::plugin::hook::Info> for PluginInfo {
             kind: Kind::Hook,
             patterns: Vec::new(),
             text_patterns: Vec::new(),
+            preview_patterns: Vec::new(),
             events: i.events,
             permissions: i.permissions,
             granted: Vec::new(),
@@ -214,6 +285,7 @@ impl From<storage::exports::apeiron::plugin::storage::Info> for PluginInfo {
             kind: Kind::Storage,
             patterns: Vec::new(),
             text_patterns: Vec::new(),
+            preview_patterns: Vec::new(),
             events: Vec::new(),
             permissions: i.permissions,
             granted: Vec::new(),
@@ -258,8 +330,10 @@ impl PluginInfo {
             )));
         }
         match self.kind {
-            Kind::TypeDriver | Kind::Importer
-                if self.patterns.is_empty() && self.text_patterns.is_empty() =>
+            Kind::TypeDriver | Kind::Importer | Kind::Exporter
+                if self.patterns.is_empty()
+                    && self.text_patterns.is_empty()
+                    && self.preview_patterns.is_empty() =>
             {
                 return Err(Error::Invalid(format!("plugin {n} names no file patterns")));
             }
@@ -406,6 +480,35 @@ impl Runtime {
         })
     }
 
+    /// Runs `f` on a new instance of `component`, a type driver that also
+    /// previews files.
+    fn call_previewer<T>(
+        &self,
+        component: &Component,
+        time_limit: Duration,
+        f: impl FnOnce(&PreviewerPlugin, &mut Store<State>) -> wasmtime::Result<T>,
+    ) -> std::result::Result<T, String> {
+        self.run(time_limit, &[], |store, linker| {
+            let p = PreviewerPlugin::instantiate(&mut *store, component, linker)
+                .map_err(|e| format!("does not preview files: {e}"))?;
+            Ok(f(&p, store))
+        })
+    }
+
+    /// Runs `f` on a new exporter instance of `component`.
+    fn call_exporter<T>(
+        &self,
+        component: &Component,
+        time_limit: Duration,
+        f: impl FnOnce(&ExporterPlugin, &mut Store<State>) -> wasmtime::Result<T>,
+    ) -> std::result::Result<T, String> {
+        self.run(time_limit, &[], |store, linker| {
+            let p = ExporterPlugin::instantiate(&mut *store, component, linker)
+                .map_err(|e| format!("is not an exporter: {e}"))?;
+            Ok(f(&p, store))
+        })
+    }
+
     /// Runs `f` on a new hook instance of `component`, which may reach the
     /// hosts `granted`.
     fn call_hook<T>(
@@ -490,21 +593,35 @@ fn describe(
     match runtime.call(component, limit, |p, store| {
         p.apeiron_plugin_type_driver().call_describe(store)
     }) {
-        Ok(info) => Ok(info.into()),
+        Ok(info) => {
+            let mut info = PluginInfo::from(info);
+            // A type driver may export the previewer too (PLUGIN.md §2.5).
+            if component.get_export_index(None, PREVIEWER).is_some() {
+                info.preview_patterns = runtime.call_previewer(component, limit, |p, store| {
+                    p.apeiron_plugin_previewer().call_patterns(store)
+                })?;
+            }
+            Ok(info)
+        }
         Err(driver) => match runtime.call_importer(component, limit, |p, store| {
             p.apeiron_plugin_importer().call_describe(store)
         }) {
             Ok(info) => Ok(info.into()),
-            Err(_) => match runtime.call_hook(component, limit, &[], |p, store| {
-                p.apeiron_plugin_hook().call_describe(store)
+            Err(_) => match runtime.call_exporter(component, limit, |p, store| {
+                p.apeiron_plugin_exporter().call_describe(store)
             }) {
                 Ok(info) => Ok(info.into()),
-                Err(_) => runtime
-                    .call_storage(component, limit, &[], |p, store| {
-                        p.apeiron_plugin_storage().call_describe(store)
-                    })
-                    .map(PluginInfo::from)
-                    .map_err(|_| driver),
+                Err(_) => match runtime.call_hook(component, limit, &[], |p, store| {
+                    p.apeiron_plugin_hook().call_describe(store)
+                }) {
+                    Ok(info) => Ok(info.into()),
+                    Err(_) => runtime
+                        .call_storage(component, limit, &[], |p, store| {
+                            p.apeiron_plugin_storage().call_describe(store)
+                        })
+                        .map(PluginInfo::from)
+                        .map_err(|_| driver),
+                },
             },
         },
     }
@@ -683,6 +800,59 @@ impl Plugins {
             .find(|i| i.text_patterns.iter().any(|p| name_matches(p, name)))
     }
 
+    /// What to show of a file, from the first plugin, by name, that previews
+    /// files of its name (PLUGIN.md §2.5); `None` when no plugin does or the
+    /// file holds nothing to show.
+    pub fn preview_file(&self, name: &[u8], content: &[u8]) -> Result<Option<FilePreview>> {
+        use previewer::exports::apeiron::plugin::previewer as wit;
+        let Some(info) = self
+            .infos
+            .iter()
+            .find(|i| i.preview_patterns.iter().any(|p| name_matches(p, name)))
+        else {
+            return Ok(None);
+        };
+        let failed = |message: String| Error::Failed {
+            name: info.name.clone(),
+            message,
+        };
+        let component = self.component(&info.name)?;
+        let preview = self
+            .runtime()?
+            .call_previewer(&component, self.time_limit, |p, store| {
+                p.apeiron_plugin_previewer().call_preview(store, content)
+            })
+            .map_err(failed)?
+            .map_err(|message| failed(format!("refused: {message}")))?;
+        let content = match preview {
+            None => return Ok(None),
+            // Control characters of a file from anyone could command the
+            // terminal that prints them.
+            Some(wit::Shown::Text(mut text)) => {
+                text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+                PreviewContent::Text(text)
+            }
+            Some(wit::Shown::Image(data)) => {
+                // The bytes decide the type: a page never gets a document
+                // that could run a script.
+                let media_type = image_type(&data)
+                    .ok_or_else(|| failed("gave no PNG, JPEG, WebP or GIF image".to_owned()))?;
+                PreviewContent::Image { media_type, data }
+            }
+        };
+        let size = match &content {
+            PreviewContent::Text(text) => text.len(),
+            PreviewContent::Image { data, .. } => data.len(),
+        };
+        if size > PREVIEW_LIMIT {
+            return Err(failed("gave a preview larger than 16 MiB".to_owned()));
+        }
+        Ok(Some(FilePreview {
+            plugin: info.name.clone(),
+            content,
+        }))
+    }
+
     /// The files inside an archive named `name`, from the first importer
     /// that reads it (PLUGIN.md §2.1); `None` when none does.
     pub fn read_archive(&self, name: &[u8], content: &[u8]) -> Result<Option<(String, ReadFiles)>> {
@@ -708,6 +878,39 @@ impl Plugins {
                 .map(|f| (f.path.into_bytes(), f.content))
                 .collect(),
         )))
+    }
+
+    /// An archive named `name` holding `files`, from the first exporter
+    /// that writes it (PLUGIN.md §2.4); `None` when none does.
+    pub fn write_archive(
+        &self,
+        name: &[u8],
+        files: &ReadFiles,
+    ) -> Result<Option<(String, Vec<u8>)>> {
+        use exporter::exports::apeiron::plugin::exporter as wit;
+        let Some(info) = self.first(Kind::Exporter, name) else {
+            return Ok(None);
+        };
+        let failed = |message: String| Error::Failed {
+            name: info.name.clone(),
+            message,
+        };
+        let files: Vec<wit::File> = files
+            .iter()
+            .map(|(path, content)| wit::File {
+                path: String::from_utf8_lossy(path).into_owned(),
+                content: content.clone(),
+            })
+            .collect();
+        let component = self.component(&info.name)?;
+        let bytes = self
+            .runtime()?
+            .call_exporter(&component, self.time_limit, |p, store| {
+                p.apeiron_plugin_exporter().call_write(store, &files)
+            })
+            .map_err(failed)?
+            .map_err(|message| failed(format!("refused: {message}")))?;
+        Ok(Some((info.name.clone(), bytes)))
     }
 
     /// Asks every hook of `event`, by name, about `changes` (PLUGIN.md
@@ -876,6 +1079,24 @@ impl Hooks for Plugins {
     }
 }
 
+impl ArchiveWriter for Plugins {
+    fn writes(&self, name: &[u8]) -> bool {
+        self.first(Kind::Exporter, name).is_some()
+    }
+
+    fn write(
+        &self,
+        name: &[u8],
+        files: &ReadFiles,
+    ) -> std::result::Result<(String, Vec<u8>), String> {
+        match self.write_archive(name, files) {
+            Ok(Some(written)) => Ok(written),
+            Ok(None) => Err("no plugin writes it".to_owned()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
 impl ArchiveReader for Plugins {
     fn reads(&self, name: &[u8]) -> bool {
         self.first(Kind::Importer, name).is_some()
@@ -941,6 +1162,7 @@ mod tests {
             kind: Kind::TypeDriver,
             patterns: vec!["*.txt".to_owned()],
             text_patterns: Vec::new(),
+            preview_patterns: Vec::new(),
             events: Vec::new(),
             permissions: permissions.iter().map(|p| (*p).to_owned()).collect(),
             granted: Vec::new(),

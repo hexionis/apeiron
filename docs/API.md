@@ -176,6 +176,7 @@ Every operation takes one plain request value and returns one plain result value
 | `read_file` | snapshot, path of a file | the file's size; its content is written to a `Write` as it is read, so it is not in the JSON API ([SHARE.md](SHARE.md)) | No |
 | `diff` | two snapshots | `Vec<Change>`: path and added, removed or modified | No |
 | `diff_text` | two snapshots | `Vec<TextDiff>`: path, kind, and the changed lines a plugin shows or why it could not ([TEXT.md](TEXT.md)) | No |
+| `preview` | snapshot, path of a file | `Preview`: the plugin and its `text`, or an `image` in base64 with its `media_type`; null when no plugin previews the file or it holds nothing to show ([PLUGIN.md](PLUGIN.md) §2.5) | No |
 | `refs` | — | `Vec<RefInfo>`: name and snapshot id | No |
 | `reflog` | ref name | `Vec<ReflogEntry>` | No |
 | `operations` | optional maximum count | `Vec<Operation>`: the operations that changed the repository, newest first, with time, name, outcome (`ok`, `failed` or `cancelled`), user and what they worked on ([FORMAT.md](FORMAT.md) §9.5) | No |

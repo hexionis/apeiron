@@ -48,6 +48,104 @@ pub struct ExportOutcome {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<PathBuf>,
     pub warnings: Vec<Warning>,
+    /// The plugin that wrote a format Apeiron does not know (PLUGIN.md
+    /// §2.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+}
+
+/// The most file content given to an exporter plugin, as to every plugin
+/// (PLUGIN.md §3).
+const PLUGIN_EXPORT_LIMIT: u64 = 64 << 20;
+
+/// Writes `path` of `snapshot` into a new archive `output` whose format an
+/// exporter plugin of `writer` writes (PLUGIN.md §2.4). Links are left out
+/// with a warning, as the plugin is given only files.
+pub fn export_with(
+    repo: &Repository,
+    snapshot: &ObjectId,
+    path: &[u8],
+    output: &Path,
+    writer: &dyn crate::hooks::ArchiveWriter,
+    ctl: &Control,
+) -> Result<(String, ExportOutcome)> {
+    let root = repo.read_snapshot(snapshot)?.tree;
+    let node = lookup(repo, &root, path)?;
+    ctl.set_phase(Phase::Exporting);
+    let mut out = ExportOutcome::default();
+    let mut files = Vec::new();
+    let mut budget = PLUGIN_EXPORT_LIMIT;
+    let mut add = |entry: &TreeEntry, rel: Name, out: &mut ExportOutcome| -> Result<()> {
+        ctl.check()?;
+        match &entry.kind {
+            EntryKind::File { size, blob } => {
+                if *size > budget {
+                    return Err(Error::InvalidInput(format!(
+                        "more than the 64 MiB a plugin is given; export {} as tar, zip or 7z",
+                        output.display()
+                    )));
+                }
+                budget -= size;
+                let mut content = Vec::new();
+                if let Some(blob) = blob {
+                    repo.read_file(blob, &mut content)?;
+                }
+                files.push((rel.as_bytes().to_vec(), content));
+                out.files += 1;
+                out.bytes += size;
+            }
+            EntryKind::Directory { .. } => out.dirs += 1,
+            EntryKind::Symlink { .. } => out.warnings.push(Warning {
+                path: rel,
+                kind: WarningKind::Unsupported,
+                message: "a link is not given to an exporter plugin".to_owned(),
+            }),
+        }
+        Ok(())
+    };
+    fn walk(
+        repo: &Repository,
+        tree: &Tree,
+        prefix: &Name,
+        out: &mut ExportOutcome,
+        add: &mut dyn FnMut(&TreeEntry, Name, &mut ExportOutcome) -> Result<()>,
+    ) -> Result<()> {
+        for entry in &tree.entries {
+            let rel = prefix.join(&entry.name);
+            add(entry, rel.clone(), out)?;
+            if let EntryKind::Directory { tree } = &entry.kind {
+                walk(repo, &repo.read_tree(tree)?, &rel, out, add)?;
+            }
+        }
+        Ok(())
+    }
+    match &node {
+        Node::Tree(tree) => walk(repo, tree, &Name::default(), &mut out, &mut add)?,
+        Node::Entry(entry) => add(entry, Name::default().join(&entry.name), &mut out)?,
+    }
+    let name = output
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (plugin, bytes) = writer
+        .write(name.as_bytes(), &files)
+        .map_err(|e| Error::InvalidInput(format!("{name}: {e}")))?;
+    let mut file = match File::create_new(output) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(Error::AlreadyExists(output.to_path_buf()));
+        }
+        Err(e) => return Err(e).at(output),
+    };
+    let written = file.write_all(&bytes).and_then(|()| file.sync_all());
+    if let Err(e) = written {
+        drop(file);
+        let _ = fs::remove_file(output);
+        return Err(e).at(output);
+    }
+    ctl.set_phase(Phase::Done);
+    out.plugin = Some(plugin.clone());
+    Ok((plugin, out))
 }
 
 /// Cuts a finished archive into `<file>.001`, `<file>.002` … of `size` bytes

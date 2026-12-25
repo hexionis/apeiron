@@ -788,6 +788,95 @@ fn importer_and_hook_plugins_work_in_import_and_backup() {
     assert_eq!(ok(&["log", "main"]), before, "the ref did not move");
 }
 
+/// An exporter plugin writes an archive format Apeiron does not know, and
+/// what an importer reads comes back the same (PLUGIN.md §2.4).
+#[test]
+fn an_exporter_plugin_writes_an_archive() {
+    let s = Setup::new();
+    let plugins = s.root.join("plugins");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_apeiron"))
+            .args(args)
+            .env("APEIRON_REPO", s.repo())
+            .env("APEIRON_PLUGINS", &plugins)
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let out = run(args);
+        assert_eq!(
+            code(&out),
+            Some(0),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let lines = s.root.join("mail.lines");
+    let out = run(&["export", "main", lines.to_str().unwrap()]);
+    assert_ne!(code(&out), Some(0), "no plugin writes it yet");
+    for (folder, file) in [
+        ("fixture-importer", "test_importer"),
+        ("fixture-exporter", "test_exporter"),
+    ] {
+        ok(&["plugin", "add", fixture(folder, file).to_str().unwrap()]);
+    }
+    assert!(ok(&["plugin", "list"]).contains("test-exporter 1.0  exporter"));
+    let archive = s.root.join("in.lines");
+    fs::write(&archive, "inbox/1.txt=hello\ninbox/2.txt=again\n").unwrap();
+    ok(&["import", archive.to_str().unwrap(), "--ref", "mail"]);
+    let exported: serde_json::Value =
+        serde_json::from_slice(&run(&["--json", "export", "mail", lines.to_str().unwrap()]).stdout)
+            .unwrap();
+    assert_eq!(exported["plugin"], "test-exporter", "{exported}");
+    assert_eq!(exported["files"], 2);
+    assert_eq!(
+        fs::read_to_string(&lines).unwrap(),
+        "inbox/1.txt=hello\ninbox/2.txt=again\n"
+    );
+    // It is never written over.
+    assert_ne!(
+        code(&run(&["export", "mail", lines.to_str().unwrap()])),
+        Some(0)
+    );
+}
+
+/// `apeiron preview` prints text and writes an image (PLUGIN.md §2.5).
+#[test]
+fn a_plugin_previews_files() {
+    let s = Setup::new();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_apeiron"))
+            .args(args)
+            .env("APEIRON_REPO", s.repo())
+            .env("APEIRON_PLUGINS", s.root.join("plugins"))
+            .output()
+            .unwrap()
+    };
+    let folder = s.root.join("shows");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("a.show"), "four").unwrap();
+    fs::write(folder.join("b.show"), "image").unwrap();
+    let backup = run(&["backup", folder.to_str().unwrap(), "--ref", "shows"]);
+    assert_eq!(code(&backup), Some(0));
+    let missing = run(&["preview", "shows", "a.show"]);
+    assert_eq!(code(&missing), Some(1), "no plugin previews it yet");
+    let added = run(&["plugin", "add", fixture_plugin().to_str().unwrap()]);
+    assert_eq!(code(&added), Some(0));
+    assert_eq!(run(&["preview", "shows", "a.show"]).stdout, b"4 bytes\n");
+    let image = s.root.join("b.png");
+    let write = [
+        "preview",
+        "shows",
+        "b.show",
+        "--output",
+        image.to_str().unwrap(),
+    ];
+    assert_eq!(code(&run(&write)), Some(0));
+    assert!(fs::read(&image).unwrap().starts_with(b"\x89PNG"));
+    assert_ne!(code(&run(&write)), Some(0), "it is never written over");
+}
+
 #[test]
 fn a_plugin_merges_what_would_be_a_conflict() {
     let s = Setup::new();

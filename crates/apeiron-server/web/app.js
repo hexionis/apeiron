@@ -545,7 +545,9 @@ async function browse(snapshot, path) {
       const full = path ? `${path}/${e.name}` : e.name;
       const name = e.kind === "dir"
         ? h("button", { type: "button", class: "link", onclick: () => browse(snapshot, full) }, `📁 ${e.name}`)
-        : `${e.kind === "symlink" ? "🔗" : "📄"} ${e.name}`;
+        : e.kind === "symlink"
+          ? `🔗 ${e.name}`
+          : h("button", { type: "button", class: "link", title: t("preview"), onclick: () => preview(snapshot, full) }, `📄 ${e.name}`);
       return h("tr", {},
         h("td", {}, name),
         h("td", { class: "num" }, e.size === null ? "" : bytes(e.size)),
@@ -563,6 +565,26 @@ async function browse(snapshot, path) {
     );
   } catch (err) {
     show(errorMessage(err));
+  }
+}
+
+// What an installed plugin shows of a file (PLUGIN.md §2.5).
+async function preview(snapshot, path) {
+  showNav("overview");
+  show(h("p", {}, t("loading")));
+  const folder = path.split("/").slice(0, -1).join("/");
+  const heading = h("h1", {}, t("preview_heading", { name: baseName(path) }));
+  const back = h("div", { class: "actions" }, h("button", { type: "button", onclick: () => browse(snapshot, folder) }, t("preview_back")));
+  try {
+    const p = await call("preview", { snapshot: snapshot.id, path });
+    const content = !p
+      ? h("p", { class: "muted" }, t("preview_none"))
+      : p.image
+        ? h("img", { class: "preview", src: `data:${p.media_type};base64,${p.image}`, alt: baseName(path) })
+        : h("pre", { class: "preview" }, p.text);
+    show(heading, h("div", { class: "card" }, content), back);
+  } catch (err) {
+    show(heading, errorMessage(err), back);
   }
 }
 

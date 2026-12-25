@@ -176,6 +176,7 @@ Her işlem tek bir düz istek değeri alır ve tek bir düz sonuç değeri dönd
 | `read_file` | snapshot, bir dosyanın yolu | dosyanın boyutu; içeriği okundukça bir `Write` içine yazılır, bu yüzden JSON API'de yoktur ([SHARE.tr.md](SHARE.tr.md)) | Hayır |
 | `diff` | iki snapshot | `Vec<Change>`: yol ve eklendi, silindi ya da değişti | Hayır |
 | `diff_text` | iki snapshot | `Vec<TextDiff>`: yol, tür ve bir eklentinin gösterdiği değişen satırlar ya da neden gösteremediği ([TEXT.tr.md](TEXT.tr.md)) | Hayır |
+| `preview` | snapshot, bir dosyanın yolu | `Preview`: eklenti ve `text`'i ya da base64 olarak `image` ve `media_type`'ı; hiçbir eklenti dosyayı önizlemiyorsa ya da gösterilecek bir şey yoksa null ([PLUGIN.tr.md](PLUGIN.tr.md) §2.5) | Hayır |
 | `refs` | — | `Vec<RefInfo>`: ad ve snapshot kimliği | Hayır |
 | `reflog` | ref adı | `Vec<ReflogEntry>` | Hayır |
 | `operations` | isteğe bağlı en fazla sayı | `Vec<Operation>`: depoyu değiştiren işlemler, en yenisi önce; zaman, ad, sonuç (`ok`, `failed` ya da `cancelled`), kullanıcı ve üzerinde çalıştıkları ([FORMAT.tr.md](FORMAT.tr.md) §9.5) | Hayır |

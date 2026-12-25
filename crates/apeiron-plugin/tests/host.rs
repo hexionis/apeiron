@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use apeiron_plugin::{Error, Plugins};
+use apeiron_plugin::{Error, Plugins, PreviewContent};
 use apeiron_services::ContentMerger;
 use apeiron_services::TextExtractor;
 
@@ -86,6 +86,28 @@ fn install_list_reopen_and_remove() {
             .list()
             .is_empty()
     );
+}
+
+#[test]
+fn previews_are_text_or_an_image_and_nothing_else() {
+    let (_dir, plugins) = installed();
+    assert_eq!(plugins.list()[0].preview_patterns, ["*.show"]);
+    let preview = |content: &[u8]| plugins.preview_file(b"a.show", content);
+    let shown = preview(b"four").unwrap().unwrap();
+    assert_eq!(shown.plugin, "test-driver");
+    assert_eq!(shown.content, PreviewContent::Text("4 bytes".into()));
+    let shown = preview(b"escape").unwrap().unwrap();
+    assert_eq!(shown.content, PreviewContent::Text("a[2J\tb\n".into()));
+    let PreviewContent::Image { media_type, .. } = preview(b"image").unwrap().unwrap().content
+    else {
+        panic!("not an image");
+    };
+    assert_eq!(media_type, "image/png");
+    assert_eq!(preview(b"none").unwrap(), None);
+    assert_eq!(plugins.preview_file(b"a.txt", b"four").unwrap(), None);
+    for bad in [&b"html"[..], b"refuse", b"trap"] {
+        assert!(matches!(preview(bad), Err(Error::Failed { .. })), "{bad:?}");
+    }
 }
 
 #[test]

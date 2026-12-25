@@ -34,9 +34,10 @@ pub use control::{Control, Phase, Progress, Warning, WarningKind};
 pub use diff::{Change, ChangeKind, diff, diff_from};
 pub use error::{Error, Result};
 pub use exclude::IGNORE_FILE;
-pub use export::{ArchiveFormat, ExportOutcome, export, export_zip_to, split_archive};
+pub use export::{ArchiveFormat, ExportOutcome, export, export_with, export_zip_to, split_archive};
 pub use hooks::{
-    ArchiveReader, HOOK_CONTENT_LIMIT, HOOK_TOTAL_LIMIT, HookChange, Hooks, ReadFiles, Verdict,
+    ArchiveReader, ArchiveWriter, HOOK_CONTENT_LIMIT, HOOK_TOTAL_LIMIT, HookChange, Hooks,
+    ReadFiles, Verdict,
 };
 pub use import::{ImportFormat, ImportOptions, ImportOutcome, import, import_with};
 pub use list::{EntryInfo, Kind, file_chunks, list, read_path, read_to};

@@ -34,6 +34,32 @@ world type-driver-plugin {
   export type-driver;
 }
 
+// What a type driver may export besides `type-driver`: something to look at
+// instead of the file itself (docs/PLUGIN.md §2.5).
+interface previewer {
+  variant shown {
+    text(string),
+    // A PNG, JPEG, WebP or GIF image.
+    image(list<u8>),
+  }
+
+  // File name patterns of the files it previews, such as `*.docx`.
+  patterns: func() -> list<string>;
+
+  // The preview of a file, or `none` when it holds nothing to show.
+  preview: func(content: list<u8>) -> result<option<shown>, string>;
+}
+
+world previewer-plugin {
+  export previewer;
+}
+
+// A type driver with previews.
+world type-driver-preview-plugin {
+  export type-driver;
+  export previewer;
+}
+
 // An importer reads an archive format Apeiron does not know into files, for
 // `apeiron import` (docs/PLUGIN.md §2.1).
 interface importer {
@@ -138,6 +164,36 @@ world storage-plugin {
 
 world importer-plugin {
   export importer;
+}
+
+// An exporter writes files into an archive format Apeiron does not know,
+// for `apeiron export` (docs/PLUGIN.md §2.4).
+interface exporter {
+  record info {
+    // Lowercase letters, digits and `-`.
+    name: string,
+    version: string,
+    description: string,
+    // File name patterns of the archives it writes, such as `*.mbox`.
+    patterns: list<string>,
+    // Permissions the plugin asks for; exporters get none (docs/PLUGIN.md §3.1).
+    permissions: list<string>,
+  }
+
+  // One file to write: a `/`-separated path and its content.
+  record file {
+    path: string,
+    content: list<u8>,
+  }
+
+  describe: func() -> info;
+
+  // The archive holding `files`, or why it cannot be written.
+  write: func(files: list<file>) -> result<list<u8>, string>;
+}
+
+world exporter-plugin {
+  export exporter;
 }
 
 world hook-plugin {

@@ -25,7 +25,7 @@ Masaüstü arayüzünün her ekranı buradadır, aynı sözcüklerle.
 | Genel bakış | Yedekler; her biri klasörü ve en yeni sürümünün zamanıyla | Tamamlandı |
 | Yedekle | Bir klasörü `backup/<klasör adı>` ya da kullanıcının verdiği ada, notla, ilerleme ve iptalle yedekler | Tamamlandı |
 | Geçmiş | Bir yedeğin sürümleri, en yenisi önce | Tamamlandı |
-| Göz at | Bir sürümün içindeki klasörler ve dosyalar | Tamamlandı |
+| Göz at | Bir sürümün içindeki klasörler ve dosyalar; kurulu bir eklentinin bir dosya için gösterdiği önizleme | Tamamlandı |
 | Geri yükle | Bir sürümü ya da içindeki bir dosyayı veya klasörü yeni bir klasöre | Tamamlandı |
 | Karşılaştır | Önceki sürüme göre ne değiştiği, metin dosyalarının değişen satırlarıyla | Tamamlandı |
 | Denetle | Bütün depoyu denetler | Tamamlandı |

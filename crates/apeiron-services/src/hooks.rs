@@ -44,6 +44,17 @@ pub trait Hooks {
 /// The files an importer read: path and content.
 pub type ReadFiles = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// Writes archive formats Apeiron does not know (PLUGIN.md §2.4).
+pub trait ArchiveWriter {
+    fn writes(&self, name: &[u8]) -> bool;
+    /// The plugin that wrote it and the archive's bytes.
+    fn write(
+        &self,
+        name: &[u8],
+        files: &ReadFiles,
+    ) -> std::result::Result<(String, Vec<u8>), String>;
+}
+
 /// Reads archive formats Apeiron does not know (PLUGIN.md §2.1).
 pub trait ArchiveReader {
     fn reads(&self, name: &[u8]) -> bool;

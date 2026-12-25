@@ -32,6 +32,7 @@ use apeiron::{
 };
 use apeiron::{CreateRefRequest, DeleteRefRequest, MergeAction, MergeRequest};
 use apeiron::{DuplicatesRequest, Query, SearchRequest, Time};
+use base64::Engine;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
@@ -176,6 +177,14 @@ enum Command {
         /// Also show the changed lines of files a plugin handles, such as text
         #[arg(long)]
         text: bool,
+    },
+    /// Show what an installed plugin previews of a file in a snapshot
+    Preview {
+        snapshot: String,
+        path: String,
+        /// Write the preview into this new file, as an image must be
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
     },
     /// Write a snapshot, or one path in it, into a new or empty folder
     Restore {
@@ -2488,6 +2497,22 @@ enum PluginCommand {
     },
 }
 
+/// Writes a preview into a new file; one already there is left as it is.
+fn write_preview(preview: &apeiron::Preview, output: &Path) -> Result<(), Failure> {
+    let failed =
+        |e: String| apeiron::Error::new(ErrorKind::Io, format!("{}: {e}", output.display()));
+    let bytes = match (&preview.text, &preview.image) {
+        (Some(text), _) => text.clone().into_bytes(),
+        (None, image) => base64::prelude::BASE64_STANDARD
+            .decode(image.as_deref().unwrap_or_default())
+            .map_err(|e| failed(e.to_string()))?,
+    };
+    std::fs::File::create_new(output)
+        .and_then(|mut f| f.write_all(&bytes))
+        .map_err(|e| failed(e.to_string()))?;
+    Ok(())
+}
+
 /// What `plugin add` and `plugin install` say about an installed plugin.
 fn print_added(out: &Output, added: &apeiron::PluginAdded) {
     out.result(added, |a| {
@@ -2500,6 +2525,9 @@ fn print_added(out: &Output, added: &apeiron::PluginAdded) {
             }
             apeiron::PluginKind::Importer => {
                 say!("apeiron import reads {} with it", i.patterns.join(", "));
+            }
+            apeiron::PluginKind::Exporter => {
+                say!("apeiron export writes {} with it", i.patterns.join(", "));
             }
             apeiron::PluginKind::Hook => {
                 say!("It is called for: {}", i.events.join(", "));
@@ -2517,6 +2545,9 @@ fn print_added(out: &Output, added: &apeiron::PluginAdded) {
         }
         if !i.text_patterns.is_empty() {
             say!("Search finds the text in {}", i.text_patterns.join(", "));
+        }
+        if !i.preview_patterns.is_empty() {
+            say!("It previews {}", i.preview_patterns.join(", "));
         }
     });
 }
@@ -3162,6 +3193,36 @@ fn run(cli: Cli, out: &Output) -> Result<u8, Failure> {
                 for c in changes {
                     say!("{} {}", format::change(c.kind), c.path);
                 }
+            });
+            Ok(0)
+        }
+        Command::Preview {
+            snapshot,
+            path,
+            output,
+        } => {
+            let repo = open(cli.repo, password_file)?;
+            let preview = repo
+                .preview(&ListRequest {
+                    snapshot,
+                    path: Name::from(path.as_str()),
+                })?
+                .ok_or_else(|| {
+                    apeiron::Error::new(
+                        ErrorKind::NotFound,
+                        format!("no plugin shows a preview of {path}"),
+                    )
+                })?;
+            if let Some(output) = &output {
+                write_preview(&preview, output)?;
+            }
+            out.result(&preview, |p| match (&output, &p.text) {
+                (Some(output), _) => say!("Wrote {}", output.display()),
+                (None, Some(text)) => say!("{}", text.trim_end()),
+                (None, None) => say!(
+                    "The preview is an image ({}); write it with --output <file>",
+                    p.media_type.as_deref().unwrap_or_default()
+                ),
             });
             Ok(0)
         }
@@ -4420,6 +4481,7 @@ fn run(cli: Cli, out: &Output) -> Result<u8, Failure> {
                             let kind = match e.kind {
                                 apeiron::PluginKind::TypeDriver => "type driver",
                                 apeiron::PluginKind::Importer => "importer",
+                                apeiron::PluginKind::Exporter => "exporter",
                                 apeiron::PluginKind::Hook => "hook",
                                 apeiron::PluginKind::Storage => "storage",
                             };
@@ -4461,20 +4523,27 @@ fn run(cli: Cli, out: &Output) -> Result<u8, Failure> {
                             let kind = match i.kind {
                                 apeiron::PluginKind::TypeDriver => "type driver",
                                 apeiron::PluginKind::Importer => "importer",
+                                apeiron::PluginKind::Exporter => "exporter",
                                 apeiron::PluginKind::Hook => "hook",
                                 apeiron::PluginKind::Storage => "storage",
                             };
+                            let mut handles: Vec<&str> = Vec::new();
+                            for p in i
+                                .patterns
+                                .iter()
+                                .chain(&i.text_patterns)
+                                .chain(&i.preview_patterns)
+                                .chain(&i.events)
+                            {
+                                if !handles.contains(&p.as_str()) {
+                                    handles.push(p);
+                                }
+                            }
                             say!(
                                 "{} {}  {kind}  {}  {}",
                                 i.name,
                                 i.version,
-                                [
-                                    i.patterns.as_slice(),
-                                    i.text_patterns.as_slice(),
-                                    i.events.as_slice()
-                                ]
-                                .concat()
-                                .join(" "),
+                                handles.join(" "),
                                 i.description
                             );
                         }

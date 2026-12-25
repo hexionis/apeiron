@@ -32,12 +32,13 @@ Bir eklenti, `crates/apeiron-plugin/wit/plugin.wit` içinde WIT ile yazılmış 
 
 Paket adındaki sürüm, programın API'sinden ayrı olan eklenti API sürümüdür (VISION.tr.md). Başka bir sürüm için yapılmış bir eklenti arayüze uymaz ve eklenirken reddedilir.
 
-Bir eklenti, dışa verdiği arayüze göre üç türden biridir; `plugin add` onları bu sırayla dener ve `plugin list` türü adlandırır. İçe aktarıcı ve kanca daha sonra, tür sürücüsünü değiştirmeden aynı 0.2 sürümüne geldi; önceden yapılmış eklentiler uymaya devam eder.
+Bir eklenti, dışa verdiği arayüze göre beş türden biridir; `plugin add` hangisi olduğunu bulur ve `plugin list` türü adlandırır. Tür sürücüsünden sonraki türler ve tür sürücüsünün önizlemeleri (§2.5) daha sonra, tür sürücüsünü değiştirmeden aynı 0.2 sürümüne geldi; önceden yapılmış eklentiler uymaya devam eder.
 
 | Tür | Arayüz | Ne içindir |
 | --- | --- | --- |
-| Tür sürücüsü | `type-driver` | Bildiği dosyaları birleştirmek, farklarını göstermek ve metinlerini okumak (§4) |
+| Tür sürücüsü | `type-driver` | Bildiği dosyaları birleştirmek, farklarını göstermek, metinlerini okumak ve `previewer` arayüzünü de veriyorsa önizlemek (§4, §2.5) |
 | İçe aktarıcı | `importer` | Apeiron'un bilmediği arşiv biçimlerini `apeiron import` için okumak (§2.1) |
+| Dışa aktarıcı | `exporter` | Apeiron'un bilmediği arşiv biçimlerini `apeiron export` için yazmak (§2.4) |
 | Kanca | `hook` | Bir yedeğe, ref'i ilerlemeden önce bakmak ve onu durdurmak ya da ondan sonra başka bir hizmete haber vermek (§2.2) |
 | Depolama arka ucu | `storage` | Depo kopyalarını Apeiron'un kendi başına ulaşamadığı yerlerde tutmak (§2.3) |
 
@@ -75,6 +76,21 @@ Bir depolama arka ucu, depo kopyalarını Apeiron'un kendi başına ulaşamadı�
 
 `plugin://<name>/<settings>` uzak deposu olarak kullanılır, örneğin `apeiron remote add cloud 'plugin://example-cloud/bucket=photos'`: her çağrı adın ardından gelen metni alır. Bilgisayardan çıkan her uzak depo gibi yalnızca şifreli bir depo onu kullanabilir. Bir çağrı on dakika sürebilir; bu, yavaş bir hatta bir paket için yeterlidir; diğer sınırlar §3'tekilerdir.
 
+### 2.4 Dışa aktarıcılar
+
+`describe()` adı, sürümü, açıklamayı, yazdığı arşivlerin `*.mbox` gibi dosya adı desenlerini ve istediği izinleri verir. `write(files)` dosyaları, her biri `/` ile ayrılmış bir yol ve içeriği olarak alır; arşivi ya da bir hata mesajı döndürür.
+
+`apeiron export <snapshot> <file>`, ad tar, zip ve 7z'den biri değilse ve `--format` verilmemişse, deseni dosyanın adına uyan ilk dışa aktarıcıyı (ada göre) kullanır (CLI.tr.md §3). Dosyalar toplamda en fazla 64 MiB olabilir. Eklentiye yalnızca dosyalar verilir: bağlantılar bir uyarıyla dışarıda bırakılır; boş klasörler, izinler ve zamanlar arşivde olmaz. Zaten var olan bir dosyanın üzerine asla yazılmaz. Sonuç eklentiyi `plugin` alanında adlandırır.
+
+### 2.5 Önizlemeler
+
+Bir tür sürücüsü `previewer` arayüzünü de verebilir: dosyanın kendisi yerine bakılacak bir şey. `patterns()` önizlediği dosyaları adlandırır; `preview(content)` metin, bir resim, dosyada gösterilecek bir şey yoksa `none` ya da bir hata mesajı döndürür.
+
+1. `apeiron preview <snapshot> <path>` metni yazdırır ya da `--output` ile önizlemeyi yeni bir dosyaya yazar; `preview` işlemi (API.tr.md §8.3) onu programlara verir. Sayfalarda bir dosyanın adını seçmek önizlemesini gösterir; terminal arayüzü metni gösterir, önizleme bir resimse bunu söyler.
+2. Önizleme deseni dosyanın adına uyan ilk eklentiye (ada göre) sorulur. Dosya en fazla 64 MiB, önizleme en fazla 16 MiB olabilir.
+3. Bir resim PNG, JPEG, WebP ya da GIF olmalıdır; Apeiron bunu ilk baytlarından denetler ve başka her şeyi reddeder. Böylece bir sayfa, bir eklentiden gelen ve betik çalıştırabilecek bir belgeyi asla göstermez. Metinden, satır sonları ve sekmeler dışındaki kontrol karakterleri çıkarılır; böylece metin bir terminale komut veremez.
+4. Belgeler eklentisi (SEARCH.tr.md §3) PDF ve ofis dosyalarını, metinlerinin ilk 64 KiB'ı olarak önizler. Önizleme gelmeden önce kurulmuş bir eklenti, önizlemek için yeniden kurulur.
+
 ## 3. Sandbox
 
 ```mermaid
@@ -99,7 +115,7 @@ flowchart LR
 
 Tek izin `net:<host>` ya da `net:<host>:<port>`'tur, örneğin `net:hooks.example.com`.
 
-1. Bir eklenti ulaşması gereken ana makineleri `describe()` içinde adlandırır. `apeiron plugin add <file> --allow net:<host>` (ve `plugin install`) onu ancak hepsine komut satırında izin verilmişse kurar ve onları açıklamasında `granted` olarak tutar; yoksa hangi `--allow`'a ihtiyaç duyduğunu söyler ve hiçbir şey kurmaz. Tür sürücüleri ve içe aktarıcılar hiç isteyemez.
+1. Bir eklenti ulaşması gereken ana makineleri `describe()` içinde adlandırır. `apeiron plugin add <file> --allow net:<host>` (ve `plugin install`) onu ancak hepsine komut satırında izin verilmişse kurar ve onları açıklamasında `granted` olarak tutar; yoksa hangi `--allow`'a ihtiyaç duyduğunu söyler ve hiçbir şey kurmaz. Tür sürücüleri, içe ve dışa aktarıcılar hiç isteyemez.
 2. Eklenti ağa WASI HTTP üzerinden ulaşır. Her istek denetlenir: ana makinesine izin verilmiş olmalı ve bu bilgisayar (`localhost`, `127.0.0.1`, `[::1]`) dışında HTTPS kullanmalıdır. Diğer her şey eklentinin bir hata olarak gördüğü `HTTP request denied` ile reddedilir.
 3. Eskisi gibi soket, dosya, değişken ya da argüman almaz. `plugin list` ve `plugin add` bir eklentinin nereye ulaşabileceğini gösterir.
 
@@ -141,7 +157,7 @@ SHA-256, dosyanın indekstekiyle aynı olduğunu güvenceye alır, indeksin dür
 
 | Crate | Görev | Durum |
 | --- | --- | --- |
-| `apeiron-plugin` | Wasmtime üzerinde eklenti ortamı: kurma, listeleme, kaldırma, birleştirme çağrıları, içe aktarıcılar, kancalar ve mağaza | Tamamlandı |
-| `apeiron-services` | Çatışma kopyası oluşturmadan önce bir tür sürücüsüne sorar; bir yedek, içe aktarma ya da birleştirme ref'ini ilerletmeden önce ve sonra kancaları, `import` içinde içe aktarıcıları çalıştırır | Tamamlandı |
-| `apeiron` | Eklenti işlemleri ve `merge` ile `sync` içinde eklentiler (API.tr.md §8.3) | Tamamlandı |
-| `apeiron-cli` | `apeiron plugin` | Tamamlandı |
+| `apeiron-plugin` | Wasmtime üzerinde eklenti ortamı: kurma, listeleme, kaldırma, birleştirme çağrıları, önizlemeler, içe ve dışa aktarıcılar, kancalar ve mağaza | Tamamlandı |
+| `apeiron-services` | Çatışma kopyası oluşturmadan önce bir tür sürücüsüne sorar; bir yedek, içe aktarma ya da birleştirme ref'ini ilerletmeden önce ve sonra kancaları, `import` içinde içe aktarıcıları, `export` içinde dışa aktarıcıları çalıştırır | Tamamlandı |
+| `apeiron` | Eklenti işlemleri, `preview` ve `merge` ile `sync` içinde eklentiler (API.tr.md §8.3) | Tamamlandı |
+| `apeiron-cli` | `apeiron plugin`, `apeiron preview` | Tamamlandı |

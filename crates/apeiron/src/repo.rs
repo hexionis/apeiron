@@ -19,8 +19,8 @@ use crate::types::{
     TransferRequest,
 };
 use crate::types::{
-    CreateRefRequest, DuplicatesRequest, MergeRequest, MirrorReport, MirroredRef, RemoteGcRequest,
-    RemoteRequest, SearchRequest, SwitchRequest, TextDiff,
+    CreateRefRequest, DuplicatesRequest, MergeRequest, MirrorReport, MirroredRef, Preview,
+    RemoteGcRequest, RemoteRequest, SearchRequest, SwitchRequest, TextDiff,
 };
 use crate::{
     AddFileReport, AddFileRequest, ArchiveFormat, BackupReport, BackupRequest, Change, EntryInfo,
@@ -774,21 +774,51 @@ impl Repository {
     /// Writes a snapshot, or one path in it, into a new tar, zip or 7z file.
     pub fn export(&self, request: ExportRequest) -> Result<Job<ExportReport>> {
         let snapshot = self.resolve(&request.snapshot)?;
-        let format = match request.format {
-            Some(format) => format,
-            None => ArchiveFormat::from_path(&request.output).ok_or_else(|| {
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "cannot tell the archive format of {}; use .tar, .zip or .7z",
-                        request.output.display()
-                    ),
-                )
-            })?,
+        let format = request
+            .format
+            .or_else(|| ArchiveFormat::from_path(&request.output));
+        let name = request
+            .output
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // A format Apeiron does not know may be one an exporter plugin
+        // writes (PLUGIN.md §2.4).
+        let plugins = match format {
+            Some(_) => None,
+            None => self
+                .plugins()?
+                .filter(|p| services::ArchiveWriter::writes(&**p, name.as_bytes())),
         };
+        if format.is_none() && plugins.is_none() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "cannot tell the archive format of {}; use .tar, .zip or .7z, or install a plugin that writes it",
+                    request.output.display()
+                ),
+            ));
+        }
         let repo = self.clone();
         Job::spawn("export", move |ctl| {
             let core = repo.view()?;
+            let Some(format) = format else {
+                let writer = plugins
+                    .as_deref()
+                    .map(|p| p as &dyn services::ArchiveWriter);
+                let Some(writer) = writer else {
+                    return Err(Error::new(ErrorKind::Internal, "no exporter"));
+                };
+                let (_, report) = services::export_with(
+                    &core,
+                    &snapshot,
+                    request.path.as_bytes(),
+                    &request.output,
+                    writer,
+                    ctl,
+                )?;
+                return Ok(report);
+            };
             let mut report = services::export(
                 &core,
                 &snapshot,
@@ -984,6 +1014,43 @@ impl Repository {
             out.push(diff);
         }
         Ok(out)
+    }
+
+    /// What an installed plugin shows of the file at a path (PLUGIN.md
+    /// §2.5); `None` when none previews files of its name, or the file holds
+    /// nothing to show.
+    pub fn preview(&self, request: &ListRequest) -> Result<Option<Preview>> {
+        use base64::Engine;
+        let core = self.view()?;
+        let snapshot = spec::resolve(&core, &request.snapshot)?;
+        let path = request.path.as_bytes();
+        let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+        let content = services::read_path(&core, &snapshot, path, services::PLUGIN_SIZE_LIMIT)?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("{} is not a file of at most 64 MiB", request.path),
+                )
+            })?;
+        let Some(plugins) = self.plugins()? else {
+            return Ok(None);
+        };
+        Ok(plugins.preview_file(name, &content)?.map(|p| {
+            let mut preview = Preview {
+                plugin: p.plugin,
+                text: None,
+                image: None,
+                media_type: None,
+            };
+            match p.content {
+                apeiron_plugin::PreviewContent::Text(text) => preview.text = Some(text),
+                apeiron_plugin::PreviewContent::Image { media_type, data } => {
+                    preview.image = Some(base64::prelude::BASE64_STANDARD.encode(data));
+                    preview.media_type = Some(media_type.to_owned());
+                }
+            }
+            preview
+        }))
     }
 
     /// Finds files by name, metadata and text in a snapshot or in its

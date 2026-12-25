@@ -43,7 +43,7 @@ Key design ideas:
 | Services | Versioning, archive, backup, sync, search, policy | `apeiron-services`, `apeiron-git` | In progress (backup, restore, diff, sync, merge, search, Git import and export) |
 | Core | Object model, storage engine, integrity, encryption, operation log | `apeiron-core` | In progress |
 | Storage targets | Local disk, external disk, network storage, remote targets | `apeiron-core` (`Store`, folders), `apeiron-remote` (SFTP, S3, another device with `peer://`), `apeiron-plugin` (storage backend plugins, `plugin://`) | Done |
-| Plugins | Type drivers, storage backends, importers/exporters, hooks | `apeiron-plugin` | In progress (host, type drivers, importers, hooks, storage backends and the plugin store done; exporters not written) |
+| Plugins | Type drivers, storage backends, importers/exporters, hooks | `apeiron-plugin` | Done |
 
 Rules that apply to every crate:
 
@@ -95,7 +95,7 @@ A ref names a snapshot; a snapshot points at a root tree and at its parent snaps
 | Ref | A name pointing at a snapshot; branch, tag and backup point alike | Done |
 | Store | Where objects are kept; the same interface for every target | Done (folder, SFTP, S3) |
 | Policy | Retention, encryption, sync and verification rules | Done (retention rules, legal holds and pruning, [ARCHIVE.md](ARCHIVE.md), [FORMAT.md](FORMAT.md) §13.4; how often data is verified and refs, synced folders too, get new snapshots, [REPORTS.md](REPORTS.md) §3.2) |
-| Type driver | Type-specific diff, merge, preview and indexing, as a plugin | In progress (diff, merge and the text for search are done, [PLUGIN.md](PLUGIN.md); preview is not) |
+| Type driver | Type-specific diff, merge, preview and indexing, as a plugin | Done ([PLUGIN.md](PLUGIN.md)) |
 
 Blob, tree and snapshot are encoded in canonical CBOR with `minicbor`. The backup and versioning services create them from real files.
 

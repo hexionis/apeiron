@@ -17,6 +17,7 @@ apeiron-git = { package = "apeiron-git-rs", path = "../apeiron-git" }
 apeiron-plugin = { package = "apeiron-plugin-rs", path = "../apeiron-plugin" }
 apeiron-remote = { package = "apeiron-remote-rs", path = "../apeiron-remote" }
 apeiron-services = { package = "apeiron-services-rs", path = "../apeiron-services" }
+base64 = "0.23.1"
 dirs = "6.0.0"
 gethostname = "1.1.0"
 schemars = "1.2.1"

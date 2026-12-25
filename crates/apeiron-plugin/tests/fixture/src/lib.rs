@@ -1,8 +1,9 @@
 //! Merges `*.merge` files as `base|ours|theirs`, and misbehaves when `ours`
 //! asks it to: `trap`, `loop`, `alloc`, `conflict`, `refuse`, `sandbox`.
 
-wit_bindgen::generate!({ path: "../../wit", world: "type-driver-plugin" });
+wit_bindgen::generate!({ path: "../../wit", world: "type-driver-preview-plugin" });
 
+use exports::apeiron::plugin::previewer::{self, Shown};
 use exports::apeiron::plugin::type_driver::{Guest, Info};
 
 struct Driver;
@@ -63,6 +64,24 @@ impl Guest for Driver {
             b"refuse" => Err("refused on purpose".into()),
             b"none" => Ok(None),
             _ => Ok(Some(String::from_utf8_lossy(&content).to_uppercase())),
+        }
+    }
+}
+
+impl previewer::Guest for Driver {
+    fn patterns() -> Vec<String> {
+        vec!["*.show".into()]
+    }
+
+    fn preview(content: Vec<u8>) -> Result<Option<Shown>, String> {
+        match content.as_slice() {
+            b"trap" => panic!("asked to crash"),
+            b"refuse" => Err("refused on purpose".into()),
+            b"none" => Ok(None),
+            b"escape" => Ok(Some(Shown::Text("a\x1b[2J\tb\r\n".into()))),
+            b"html" => Ok(Some(Shown::Image(b"<script></script>".to_vec()))),
+            b"image" => Ok(Some(Shown::Image(b"\x89PNG\r\n\x1a\nrest".to_vec()))),
+            _ => Ok(Some(Shown::Text(format!("{} bytes", content.len())))),
         }
     }
 }

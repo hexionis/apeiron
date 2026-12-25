@@ -357,6 +357,8 @@ impl Screen for Browse {
             let mut buttons = Vec::new();
             if kind == "dir" {
                 buttons.push(button('o', cx.t("browse"), act_on("open", n)));
+            } else if kind == "file" {
+                buttons.push(button('p', cx.t("preview"), act_on("preview", n)));
             }
             buttons.push(button('r', cx.t("restore_this"), act_on("restore", n)));
             items.push(row(
@@ -377,12 +379,55 @@ impl Screen for Browse {
                 self.snapshot.clone(),
                 self.full(act.arg),
             ))),
+            "preview" => Step::Push(Box::new(Preview {
+                snapshot: self.snapshot.clone(),
+                path: self.full(act.arg),
+                shown: Value::Null,
+            })),
             "restore" => Step::Push(Box::new(Restore::new(
                 self.snapshot.clone(),
                 self.full(act.arg),
             ))),
             _ => Step::Stay,
         }
+    }
+}
+
+/// What an installed plugin shows of a file (PLUGIN.md §2.5).
+struct Preview {
+    snapshot: Value,
+    path: String,
+    shown: Value,
+}
+
+impl Screen for Preview {
+    fn nav(&self) -> Nav {
+        Nav::Overview
+    }
+
+    fn load(&mut self, cx: &Ctx) -> apeiron::Result<()> {
+        self.shown = cx.call(
+            "preview",
+            json!({"snapshot": text(&self.snapshot, "id"), "path": self.path}),
+        )?;
+        Ok(())
+    }
+
+    fn build(&self, cx: &Ctx, _page: &Page) -> Vec<Item> {
+        let name = base_name(&self.path);
+        let mut items = vec![Item::Heading(cx.tw("preview_heading", &[("name", name)]))];
+        match self.shown.get("text").and_then(Value::as_str) {
+            Some(shown) => {
+                items.extend(shown.lines().map(|l| Item::Text(l.to_owned(), Tone::Plain)));
+            }
+            None if self.shown.is_null() => items.push(muted(cx.t("preview_none"))),
+            None => items.push(muted(cx.t("preview_image"))),
+        }
+        items
+    }
+
+    fn act(&mut self, _act: Act, _page: &mut Page, _cx: &mut Ctx) -> Step {
+        Step::Stay
     }
 }
 

@@ -609,6 +609,11 @@ class Repository:
             "list_page", snapshot=snapshot, path=path, after=after, limit=limit
         )
 
+    def preview(self, snapshot: str, path: str) -> Optional[Record]:
+        """What an installed plugin shows of the file at `path`: `text`, or
+        `image` in base64 with its `media_type`."""
+        return self.call("preview", snapshot=snapshot, path=path)
+
     def duplicates(self, snapshot: str = "main", smallest: int = 0) -> list:
         return self.call("duplicates", snapshot=snapshot, smallest=smallest)
 

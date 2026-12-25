@@ -195,6 +195,20 @@ pub struct TextDiff {
     pub error: Option<String>,
 }
 
+/// What a plugin shows of a file (PLUGIN.md §2.5): text or an image.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Preview {
+    pub plugin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The image in base64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// `image/png`, `image/jpeg`, `image/webp` or `image/gif`, for an image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RefInfo {
     pub name: String,

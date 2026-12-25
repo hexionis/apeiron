@@ -170,7 +170,7 @@ Proje sahibi 2026-12-01'de belgelerin sonraya bıraktığı işlerin bu sırayla
 | 14 | XML birleştiren bir eklenti ([TEXT.tr.md](TEXT.tr.md) §5) | Tamamlandı, metin eklentisinde |
 | 15 | Ağaçların ve arama sonuçlarının sayfa sayfa dönmesi ([API.tr.md](API.tr.md) §4) | Tamamlandı |
 | 16 | Senkron ve doğrulama kurallarının politika olması ([ARCHITECTURE.tr.md](ARCHITECTURE.tr.md)) | Tamamlandı |
-| 17 | Dışa aktarıcı eklentiler ve tür sürücülerinde önizleme ([ARCHITECTURE.tr.md](ARCHITECTURE.tr.md)) | Bekliyor |
+| 17 | Dışa aktarıcı eklentiler ve tür sürücülerinde önizleme ([PLUGIN.tr.md](PLUGIN.tr.md) §2.4, §2.5) | Tamamlandı; belgeler eklentisi PDF ve ofis dosyalarını önizler |
 | 18 | Yazılı bir sürümleme politikası ([API.tr.md](API.tr.md) §6) | Bekliyor |
 | 19 | Bayt bayt aynı `apeiron` ikilisi (§9, `0.6.0`) | Bekliyor |
 | 20 | macOS ve Windows'ta `apeiron mount` ([MOUNT.tr.md](MOUNT.tr.md) §5) | Bekliyor |

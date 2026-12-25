@@ -909,6 +909,13 @@
           },
           "type": "array"
         },
+        "plugin": {
+          "description": "The plugin that wrote a format Apeiron does not know (PLUGIN.md\n§2.4).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "symlinks": {
           "format": "uint64",
           "minimum": 0,
@@ -1652,6 +1659,11 @@
           "type": "string"
         },
         {
+          "const": "exporter",
+          "description": "Writes archive formats for `apeiron export`.",
+          "type": "string"
+        },
+        {
           "const": "hook",
           "description": "Looks at operations before they take effect and may stop them, or\ntells another service after them.",
           "type": "string"
@@ -2378,13 +2390,20 @@
           "type": "string"
         },
         "patterns": {
-          "description": "For a type driver, the files it merges; for an importer, the\narchives it reads.",
+          "description": "For a type driver, the files it merges; for an importer, the\narchives it reads; for an exporter, those it writes.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "permissions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "preview_patterns": {
+          "description": "The files it previews (PLUGIN.md §2.5); none for most plugins.",
           "items": {
             "type": "string"
           },
@@ -2490,6 +2509,38 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "Preview": {
+      "description": "What a plugin shows of a file (PLUGIN.md §2.5): text or an image.",
+      "properties": {
+        "image": {
+          "description": "The image in base64.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "media_type": {
+          "description": "`image/png`, `image/jpeg`, `image/webp` or `image/gif`, for an image.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plugin": {
+          "type": "string"
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "plugin"
+      ],
       "type": "object"
     },
     "Progress": {
@@ -5040,6 +5091,22 @@
       },
       "result": {
         "$ref": "#/$defs/Policy"
+      }
+    },
+    "preview": {
+      "long": false,
+      "request": {
+        "$ref": "#/$defs/ListRequest"
+      },
+      "result": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Preview"
+          },
+          {
+            "type": "null"
+          }
+        ]
       }
     },
     "prune": {

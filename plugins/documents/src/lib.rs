@@ -8,8 +8,9 @@ use std::io::{Cursor, Read};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-wit_bindgen::generate!({ path: "../../crates/apeiron-plugin/wit", world: "type-driver-plugin" });
+wit_bindgen::generate!({ path: "../../crates/apeiron-plugin/wit", world: "type-driver-preview-plugin" });
 
+use exports::apeiron::plugin::previewer::{self, Shown};
 use exports::apeiron::plugin::type_driver::{Guest, Info};
 
 /// The names this plugin finds text in. The content decides how it is read.
@@ -186,7 +187,7 @@ impl Guest for Documents {
         Info {
             name: "documents".into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            description: "Finds the text inside PDF and office files".into(),
+            description: "Finds and previews the text inside PDF and office files".into(),
             patterns: Vec::new(),
             text_patterns: PATTERNS.iter().map(|p| (*p).to_owned()).collect(),
             permissions: Vec::new(),
@@ -206,6 +207,28 @@ impl Guest for Documents {
     }
 }
 
+/// The most text a preview shows; the rest is in the file itself.
+const MAX_PREVIEW: usize = 64 << 10;
+
+/// The start of `text`, at most `max` bytes of it.
+fn start_of(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        text.truncate(text.floor_char_boundary(max));
+        text.push('…');
+    }
+    text
+}
+
+impl previewer::Guest for Documents {
+    fn patterns() -> Vec<String> {
+        PATTERNS.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    fn preview(content: Vec<u8>) -> Result<Option<Shown>, String> {
+        Ok(extract(&content)?.map(|text| Shown::Text(start_of(text, MAX_PREVIEW))))
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 export!(Documents);
 
@@ -217,6 +240,12 @@ mod tests {
     use lopdf::{Document, Object, Stream, dictionary};
 
     use super::*;
+
+    #[test]
+    fn a_long_preview_is_cut_between_characters() {
+        assert_eq!(start_of("kısa".into(), 10), "kısa");
+        assert_eq!(start_of("kısa".into(), 2), "k…");
+    }
 
     fn zip_of(entries: &[(&str, &str)]) -> Vec<u8> {
         let mut out = Cursor::new(Vec::new());
