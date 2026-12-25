@@ -113,8 +113,9 @@ impl Filesystem for Mount {
         match self.tree.child(&parent.node, name.as_bytes()) {
             Ok(Some(child)) => {
                 let ino = self.number(&child);
+                // The name `latest` stands for another snapshot tomorrow.
                 reply.entry(
-                    &Self::ttl(&child),
+                    &Self::ttl(&parent),
                     &Self::attr(req, ino, &child),
                     Generation(0),
                 );
