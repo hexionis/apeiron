@@ -31,7 +31,7 @@ Key design ideas:
 - **One object graph, many policies.** Versioning, backup, archiving and sync all read and write the same chunks, blobs, trees, snapshots and refs. There is no separate engine for each.
 - **Strict layering.** Each layer uses only the layer directly below it. The core knows no plugin and no interface.
 - **Immutable, content-addressed objects.** An object is named by its hash and never modified. Every write follows "write → `fsync` → atomically update the ref".
-- **The core is synchronous.** Tokio is used only in the network, sync and daemon layers; the core stays plain blocking code so it is easy to embed and to test.
+- **The core is synchronous.** Tokio is used only in the network, sync and daemon layers, and by the mount on macOS; the core stays plain blocking code so it is easy to embed and to test.
 - **No hidden back door.** The CLI and every interface use the same public API that external developers use.
 
 ## 2. Layers and crates

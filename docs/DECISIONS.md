@@ -1333,3 +1333,24 @@ ADR 001â€“008 were made before Stage 0 began ([VISION.md](VISION.md)). ADR 009â€
 | Logs only | No timing that a tracing system can show and compare |
 
 **Consequences.** Spans inside a job and trace context from callers wait until they are asked for; adding them may then justify the crates.
+
+## ADR-063: macOS mounts through its own NFS client, Windows through Projected File System
+
+**Status:** Accepted (2026-12-25)
+
+**Context.** ADR-056 left `apeiron mount` for Linux only: on macOS `fuser` needs macFUSE, a system extension the user must install and allow, and Windows has no FUSE ([MOUNT.md](MOUNT.md)).
+
+**Decision.** On macOS `apeiron-mount` runs an NFS version 3 server on `127.0.0.1` with `nfs3_server` and mounts it with the system's `mount_nfs`. The root is given out once, handles carry a random secret, and calls of other users are refused. On Windows it uses Projected File System; the system calls are in `apeiron-sys`, and the library of the feature is loaded only when a repository is mounted. What Windows keeps on the disk is recorded, taken away when a ref moves, and deleted at the end.
+
+**Rationale.** Both are parts of the system, so nothing is installed and the release machines build everything. Snapshots are read-only, which avoids what is hard in NFS: locks, and writes that arrive late.
+
+**Alternatives considered.**
+
+| Alternative | Why not chosen |
+| --- | --- |
+| macFUSE | A system extension to install and allow, and its files are needed to build |
+| WinFsp | A driver to install; its Rust library is LGPL or GPL |
+| NFS on Windows too | The NFS client is missing from the Home editions |
+| WebDAV | Windows limits the size of the files |
+
+**Consequences.** Windows needs the feature turned on once by an administrator, and files that were opened lie on its disk until the end of the mount, also those of an encrypted repository. `tokio` is now also used by the mount on macOS. ADR-056 still holds for Linux.

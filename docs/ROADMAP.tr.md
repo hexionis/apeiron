@@ -138,7 +138,7 @@ Proje sahibi 2026-11-20'de hem kişisel geliştiriciler hem kurumlar için bu ö
 | `0.5.0` | Kiracı ve kullanıcı başına kota, bant genişliği sınırı ([VISION.tr.md](VISION.tr.md)), SCIM ile kullanıcı oluşturma ve kapatma ([USERS.tr.md](USERS.tr.md) §2.1, §4.1, [TENANTS.tr.md](TENANTS.tr.md) §2.1) | Tamamlandı |
 | `0.6.0` | Sürümlere güven: formatın fuzzing'i, yeniden üretilebilir derleme, Sigstore ile imzalı sürümler ([SECURITY.tr.md](../SECURITY.tr.md) §4) | Tamamlandı; `apeiron` ancak §10'un 19. işinden beri derlemeler arasında bayt bayt aynı |
 | `0.7.0` | Paketler: `.deb` ve `cargo install --git` yanında Homebrew, AUR, winget, Chocolatey, Flathub, RPM ve Nix ([GUIDE.tr.md](GUIDE.tr.md) §2.4) | RPM, Homebrew ve Nix için tamamlandı; AUR, Chocolatey ve winget dosyaları her sürüm için yazılır ve proje sahibinin hesaplarını bekler; Flathub hazırlanmadı |
-| `0.8.0` | `apeiron mount`: her snapshot'ı FUSE (Linux, macOS) ve ProjFS (Windows) ile salt okunur bir klasör olarak açma ([MOUNT.tr.md](MOUNT.tr.md)) | Linux için tamamlandı; macOS ve Windows derlenmiyor |
+| `0.8.0` | `apeiron mount`: her snapshot'ı FUSE (Linux), NFS (macOS) ve ProjFS (Windows) ile salt okunur bir klasör olarak açma ([MOUNT.tr.md](MOUNT.tr.md)) | Tamamlandı; macOS ve Windows `0.14.0`'dan sonra (§10) |
 | `0.9.0` | restic ve Borg depolarını ve Git LFS'in büyük dosyalarını içe aktarma ([CLI.tr.md](CLI.tr.md) §4.4, [GIT.tr.md](GIT.tr.md) §2.3) | Tamamlandı |
 | `0.10.0` | Yapay zekâ ajanları için kontrol noktaları, bir ajanın işini geri alma, geçmiş, fark ve arama için bir MCP sunucusu ([AGENTS.tr.md](AGENTS.tr.md)) | Tamamlandı |
 | `0.11.0` | Uygulama tutarlı yedek: PostgreSQL ve MySQL dökümleri, Windows VSS, btrfs, ZFS ve LVM snapshot'ları, Docker birimleri, Kubernetes birimleri ([CONSISTENT.tr.md](CONSISTENT.tr.md)) | Tamamlandı; PostgreSQL, btrfs ve Docker denendi, diğerleri henüz değil |
@@ -173,6 +173,6 @@ Proje sahibi 2026-12-01'de belgelerin sonraya bıraktığı işlerin bu sırayla
 | 17 | Dışa aktarıcı eklentiler ve tür sürücülerinde önizleme ([PLUGIN.tr.md](PLUGIN.tr.md) §2.4, §2.5) | Tamamlandı; belgeler eklentisi PDF ve ofis dosyalarını önizler |
 | 18 | Yazılı bir sürümleme politikası ([API.tr.md](API.tr.md) §6) | Tamamlandı |
 | 19 | Bayt bayt aynı `apeiron` ikilisi (§9, `0.6.0`) | Linux'ta tamamlandı ([SECURITY.tr.md](../SECURITY.tr.md) §4) |
-| 20 | macOS ve Windows'ta `apeiron mount` ([MOUNT.tr.md](MOUNT.tr.md) §5) | Bekliyor |
+| 20 | macOS ve Windows'ta `apeiron mount` ([MOUNT.tr.md](MOUNT.tr.md) §3, ADR-063) | Tamamlandı |
 | 21 | Go, C#, Java/Kotlin, Swift, JavaScript/TypeScript ve Zig SDK'ları ([SDK.tr.md](SDK.tr.md)) | Bekliyor |
 | 22 | MySQL, ZFS, LVM ve Kubernetes'i bu bilgisayarın izin verdiği yerde denemek ([CONSISTENT.tr.md](CONSISTENT.tr.md)) | Bekliyor |

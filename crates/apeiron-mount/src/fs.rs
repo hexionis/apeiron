@@ -17,21 +17,16 @@ use fuser::{
     ReplyEmpty, ReplyEntry, ReplyOpen, Request,
 };
 
+use crate::inodes::Inodes;
 use crate::tree::{Child, Node, Tree};
 
 /// Snapshots never change; ref folders may, so they are kept only briefly.
 const SNAPSHOT_TTL: Duration = Duration::from_secs(3600);
 const REF_TTL: Duration = Duration::from_secs(1);
 
-struct Inodes {
-    /// By inode number - 1; the first is the root.
-    nodes: Vec<Child>,
-    numbers: HashMap<Node, u64>,
-}
-
 struct Mount {
     tree: Tree,
-    inodes: Mutex<Inodes>,
+    inodes: Inodes,
     open: Mutex<HashMap<u64, FileReader>>,
     next_handle: Mutex<u64>,
 }
@@ -53,21 +48,8 @@ fn system_time(t: Time) -> SystemTime {
 }
 
 impl Mount {
-    /// The inode number of `child`, given the first time it is seen.
-    fn number(&self, child: &Child) -> u64 {
-        let mut inodes = lock(&self.inodes);
-        if let Some(&n) = inodes.numbers.get(&child.node) {
-            return n;
-        }
-        inodes.nodes.push(child.clone());
-        let n = inodes.nodes.len() as u64;
-        inodes.numbers.insert(child.node.clone(), n);
-        n
-    }
-
     fn get(&self, ino: INodeNo) -> Option<Child> {
-        let index = usize::try_from(ino.0).ok()?.checked_sub(1)?;
-        lock(&self.inodes).nodes.get(index).cloned()
+        self.inodes.get(ino.0)
     }
 
     fn attr(req: &Request, ino: u64, child: &Child) -> FileAttr {
@@ -112,7 +94,7 @@ impl Filesystem for Mount {
         };
         match self.tree.child(&parent.node, name.as_bytes()) {
             Ok(Some(child)) => {
-                let ino = self.number(&child);
+                let ino = self.inodes.number(&child);
                 // The name `latest` stands for another snapshot tomorrow.
                 reply.entry(
                     &Self::ttl(&parent),
@@ -164,7 +146,7 @@ impl Filesystem for Mount {
                 Kind::File => FileType::RegularFile,
                 Kind::Symlink => FileType::Symlink,
             };
-            entries.push((self.number(&child), kind, child.name));
+            entries.push((self.inodes.number(&child), kind, child.name));
         }
         for (i, (n, kind, name)) in entries.into_iter().enumerate().skip(offset as usize) {
             if reply.add(INodeNo(n), i as u64 + 1, kind, OsStr::from_bytes(&name)) {
@@ -238,7 +220,7 @@ impl Filesystem for Mount {
     }
 }
 
-/// `O_WRONLY | O_RDWR`, the same on Linux and macOS.
+/// `O_WRONLY | O_RDWR`.
 const fn libc_write_flags() -> i32 {
     0o1 | 0o2
 }
@@ -263,24 +245,9 @@ impl Mounted {
 
 /// Mounts the snapshots of `repo` read-only at the empty folder `at`.
 pub fn mount(repo: Repository, at: &Path) -> io::Result<Mounted> {
-    let root = Child {
-        name: Vec::new(),
-        node: Node::Folder(String::new()),
-        kind: Kind::Dir,
-        size: 0,
-        mode: 0o555,
-        mtime: Time {
-            seconds: 0,
-            nanos: 0,
-        },
-        target: None,
-    };
     let mount = Mount {
         tree: Tree::new(repo),
-        inodes: Mutex::new(Inodes {
-            numbers: HashMap::from([(root.node.clone(), 1)]),
-            nodes: vec![root],
-        }),
+        inodes: Inodes::new(),
         open: Mutex::default(),
         next_handle: Mutex::new(0),
     };
@@ -292,7 +259,11 @@ pub fn mount(repo: Repository, at: &Path) -> io::Result<Mounted> {
         MountOption::NoDev,
         MountOption::NoSuid,
     ];
-    Ok(Mounted {
-        session: fuser::spawn_mount(mount, at, &config)?,
-    })
+    let session = fuser::spawn_mount(mount, at, &config).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("{e}; the fuse3 package gives fusermount3"),
+        )
+    })?;
+    Ok(Mounted { session })
 }

@@ -155,7 +155,7 @@ enum Command {
         write: bool,
     },
     /// Show every snapshot as a read-only folder at an empty folder, until
-    /// Ctrl+C or until it is unmounted (Linux)
+    /// Ctrl+C or until it is unmounted
     Mount {
         /// An empty folder
         mountpoint: PathBuf,
@@ -5449,7 +5449,7 @@ fn run_checkpoint(
 
 /// `apeiron mount` (docs/MOUNT.md): serves the snapshots until Ctrl+C or
 /// until the folder is unmounted from outside.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn run_mount(
     repo: Option<PathBuf>,
     password_file: Option<&Path>,
@@ -5460,12 +5460,8 @@ fn run_mount(
         Some(url) => open_remote(url, password_file)?,
         None => open(repo, password_file)?,
     };
-    let mounted = apeiron_mount::mount(repo, mountpoint).map_err(|e| {
-        Failure::Usage(format!(
-            "cannot mount at {}: {e}; the fuse3 package gives fusermount3",
-            mountpoint.display()
-        ))
-    })?;
+    let mounted = apeiron_mount::mount(repo, mountpoint)
+        .map_err(|e| Failure::Usage(format!("cannot mount at {}: {e}", mountpoint.display())))?;
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let _ = ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed));
@@ -5486,7 +5482,7 @@ fn run_mount(
 
 /// A remote opened in place for `mount --remote` (MOUNT.md §2.1), with its
 /// cache in the user's cache folder, one per address.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn open_remote(url: String, password_file: Option<&Path>) -> Result<Repository, Failure> {
     let cache = dirs::cache_dir()
         .ok_or_else(|| Failure::Usage("no cache folder".to_owned()))?
@@ -5520,7 +5516,7 @@ fn open_remote(url: String, password_file: Option<&Path>) -> Result<Repository, 
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn run_mount(
     _repo: Option<PathBuf>,
     _password_file: Option<&Path>,
@@ -5529,7 +5525,7 @@ fn run_mount(
 ) -> Result<u8, Failure> {
     Err(Error::new(
         ErrorKind::Unsupported,
-        "apeiron mount works on Linux; elsewhere, restore what you need",
+        "apeiron mount works on Linux, macOS and Windows; elsewhere, restore what you need",
     )
     .into())
 }

@@ -1333,3 +1333,24 @@ ADR 001–008, Aşama 0 başlamadan önce alındı ([VISION.tr.md](VISION.tr.md)
 | Yalnızca kayıtlar | Bir izleme sisteminin gösterip karşılaştırabileceği süre bilgisi yok |
 
 **Sonuçlar.** Bir işin içindeki span'ler ve çağıranlardan gelen iz bağlamı istenene kadar bekler; onları eklemek o zaman crate'leri haklı çıkarabilir.
+
+## ADR-063: macOS kendi NFS istemcisiyle, Windows Projected File System ile bağlar
+
+**Durum:** Kabul edildi (2026-12-25)
+
+**Bağlam.** ADR-056, `apeiron mount`'u yalnızca Linux'a bırakmıştı: macOS'ta `fuser`, kullanıcının kurup izin vermesi gereken bir sistem uzantısı olan macFUSE'u ister; Windows'ta ise FUSE yoktur ([MOUNT.tr.md](MOUNT.tr.md)).
+
+**Karar.** macOS'ta `apeiron-mount`, `nfs3_server` ile `127.0.0.1` üzerinde bir NFS sürüm 3 sunucusu çalıştırır ve onu sistemin `mount_nfs`'i ile bağlar. Kök bir kez verilir, tanıtıcılar rastgele bir sır taşır ve başka kullanıcıların çağrıları reddedilir. Windows'ta Projected File System kullanır; sistem çağrıları `apeiron-sys` içindedir ve özelliğin kütüphanesi yalnızca bir depo bağlanınca yüklenir. Windows'un diskte tuttukları kaydedilir, bir ref ilerleyince kaldırılır ve sonunda silinir.
+
+**Gerekçe.** İkisi de sistemin parçasıdır; bu yüzden hiçbir şey kurulmaz ve sürüm makineleri her şeyi derler. Snapshot'lar salt okunurdur; bu, NFS'te zor olan şeylerden kaçınır: kilitler ve geç gelen yazmalar.
+
+**Değerlendirilen alternatifler.**
+
+| Alternatif | Neden seçilmedi |
+| --- | --- |
+| macFUSE | Kurulacak ve izin verilecek bir sistem uzantısı; derlemek için de dosyaları gerekir |
+| WinFsp | Kurulacak bir sürücü; Rust kütüphanesi LGPL ya da GPL'dir |
+| Windows'ta da NFS | NFS istemcisi Home sürümlerinde yoktur |
+| WebDAV | Windows dosyaların boyutunu sınırlar |
+
+**Sonuçlar.** Windows'ta özelliğin bir yönetici tarafından bir kez açılması gerekir ve açılan dosyalar, şifreli bir deponunkiler de, bağlama bitene kadar diskinde durur. `tokio` artık macOS'taki bağlamada da kullanılır. ADR-056 Linux için geçerliliğini korur.

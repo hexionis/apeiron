@@ -31,7 +31,7 @@ Temel tasarım fikirleri:
 - **Tek nesne grafiği, çok politika.** Sürümleme, yedek, arşiv ve senkron aynı chunk, blob, tree, snapshot ve ref'leri okuyup yazar. Her biri için ayrı motor yoktur.
 - **Katı katmanlama.** Her katman yalnızca hemen altındakini kullanır. Çekirdek hiçbir eklentiyi ve arayüzü tanımaz.
 - **Değişmez, içerik adresli nesneler.** Bir nesnenin adı özetidir (hash) ve nesne hiç değiştirilmez. Her yazma "yaz → `fsync` → ref'i atomik güncelle" sırasını izler.
-- **Çekirdek senkron çalışır.** Tokio yalnızca ağ, senkron ve arka plan hizmeti katmanlarında kullanılır; çekirdek, gömmesi ve test etmesi kolay olsun diye sade, bloklayan kod olarak kalır.
+- **Çekirdek senkron çalışır.** Tokio yalnızca ağ, senkron ve arka plan hizmeti katmanlarında ve macOS'taki bağlamada kullanılır; çekirdek, gömmesi ve test etmesi kolay olsun diye sade, bloklayan kod olarak kalır.
 - **Gizli iç kapı yok.** CLI ve tüm arayüzler, dış geliştiricilerin kullandığı aynı herkese açık API'yi kullanır.
 
 ## 2. Katmanlar ve crate'ler
