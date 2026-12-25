@@ -91,13 +91,57 @@ Bir web sunucusunun arka plan hizmetinin işleri, herhangi bir bilgisayardan Zam
 
 ## 6. Sürümleme politikası
 
-| İlke | Açıklama | Durum |
+Bu, başka bir programın, bir betiğin ya da saklanan bir yedeğin dayanabileceği her şey için yazılı politikadır. Hangi sürüm numarasının neyi kapsadığını, onun altında neyin değişebileceğini ve bir değişikliğin nasıl duyurulduğunu söyler.
+
+### 6.1 Sürüm numaraları
+
+| Ne | Numara | Şu an | Nerede |
+| --- | --- | --- | --- |
+| Program ve crate'leri | SemVer, hepsi için tek numara | En son sürüme bakın | `apeiron --version`, Git etiketi |
+| İşlemler: adları, istekleri, sonuçları ve hata türleri; Rust'ta ve JSON olarak | `major.minor` | 0.1 | `apeiron::API_VERSION`, `info` içindeki `api_version`, JSON şemasındaki `version` |
+| C ABI: işlevleri, türleri ve kodları | `major.minor` | 0.2 | `apeiron_abi_version()` ([SDK.tr.md](SDK.tr.md) §2) |
+| Eklenti API'si | `major.minor.patch` | 0.2.0 | `plugin.wit` içindeki paket adı ([PLUGIN.tr.md](PLUGIN.tr.md) §2) |
+| Depolama formatı | Tam sayı | 1 | Bir deponun `config` dosyasındaki `version` ([FORMAT.tr.md](FORMAT.tr.md)) |
+
+Bunlar ayrı ayrı ilerler: programın yeni bir sürümü genellikle diğerlerinin hiçbirini değiştirmez.
+
+### 6.2 Neler değişebilir
+
+Önceden çalışan bir şey çalışmaz olur ya da başka bir anlama gelirse değişiklik **uyumu bozar**: kaldırılan ya da adı değişen bir işlem, alan, işlev, komut ya da seçenek; yeni bir zorunlu alan; değişen bir varsayılan ya da çıkış kodu. Bir işlem, isteğe bağlı bir alan, bir hata türü, bir komut ya da bir seçenek eklemek uyumu bozmaz; programlar bilmedikleri sonuç alanlarını yok saymalı ve bilmedikleri hata türlerini karşılamalıdır.
+
+| Ne | 1.0'dan önce | 1.0'dan sonra |
 | --- | --- | --- |
-| Semantik sürümleme | Rust API, C ABI ve her SDK SemVer'e uyar | Planlandı |
-| 1.0 öncesi | Küçük sürümler arasında uyumu bozan değişikliklere izin verilir ve sürüm notlarında listelenir | Planlandı |
-| 1.0'dan sonra | Uyumu bozan değişiklik yalnızca yeni ana sürümde, yazılı bir uyumluluk politikasıyla | Planlandı |
-| Ayrı sürümler | Depolama formatının ([FORMAT.tr.md](FORMAT.tr.md)), C ABI'nin ve eklenti API'sinin kendi sürüm numaraları vardır | Tamamlandı: format sürümü 1, C ABI 0.1, eklenti API'si 0.2 |
-| En düşük Rust sürümü | Workspace desteklenen en düşük Rust sürümünü belirtir (şu an 1.97) | Tamamlandı |
+| İşlemler, Rust API, komutlar, seçenekler, çıkış kodları ([CLI.tr.md](CLI.tr.md) §5) ve `--json` çıktısı | Uyumu bozan bir değişiklik programın ara sürümünü, işlemler değiştiyse onlarınkini de yükseltir; bir yama sürümünde olmaz | Uyumu bozan bir değişiklik yalnızca yeni bir ana sürümde |
+| C ABI | Uyumu bozan bir değişiklik de yeni bir işlev de ara sürümü yükseltir; bir SDK, ihtiyacından eski bir kütüphaneyi reddeder | Uyumu bozan bir değişiklik ana sürümü, yeni bir işlev ara sürümü yükseltir |
+| Eklenti API'si | Bir eklenti yalnızca yapıldığı sürümde çalışır; önceden yapılmış eklentiler çalışmayı sürdürüyorsa aynı sürüme yeni arayüzler eklenebilir | Aynısı; uyumu bozan bir değişiklik yalnızca yeni bir ana sürümde |
+| Depolama formatı | Herhangi bir sürümün yazdığı bir depoyu sonraki her sürüm okur; eski programların okuyamayacağı bir değişiklik format sürümünü yükseltir | Aynısı |
+| Ayar, iş ve durum dosyaları | Önceki bir sürümün yazdığı dosyaları sonraki sürüm okur | Aynısı |
+
+Kapsam dışı: insanlar için yazdırılan metin, mesajların ifadesi, sayfalar ve terminal arayüzü, iç crate'ler (`apeiron-rs` dışındaki her crate) ve gizli olarak işaretlenmiş öğeler ya da Cargo özellikleri.
+
+### 6.3 Depolama formatı
+
+Yedekler programlardan uzun yaşar; bu yüzden formatın sözü daha katıdır ve 1.0'ı beklemez:
+
+1. Bugün yazılan veriyi sonraki her sürüm okur. Eski bir format sürümünün desteği asla kaldırılmaz.
+2. Bilmediği bir format sürümüyle karşılaşan bir program depoyu reddeder ve hiçbir şeyi değiştirmez (FORMAT.tr.md §1).
+3. Yeni bir sürüm kodlanmadan önce FORMAT.tr.md'ye yazılır; var olan bir depo ona yalnızca sahibi isteyince geçirilir.
+4. Eski bir programa dönmek, yalnızca format sürümü aynıysa ve eski program kullanılan her kuralı, örneğin saklama kilitlerini (FORMAT.tr.md §16.4) biliyorsa güvenlidir.
+
+### 6.4 Duyurma ve kaldırma
+
+1. Uyumu bozan bir değişiklik, commit'inde türden sonra `!` ya da bir `BREAKING CHANGE:` satırıyla işaretlenir (CONTRIBUTING.tr.md §5) ve sürüm yayımlanmadan önce, yerine ne yapılacağıyla birlikte sürüm notlarında listelenir. 0.14.0'a kadarki sürümlerin notlarında yalnızca değişikliklere bir bağlantı vardır.
+2. İkisi birlikte var olabiliyorsa eski yol yenisinin yanında, 1.0'dan önce en az bir ara sürüm, 1.0'dan sonra bir sonraki ana sürüme kadar kalır. Belgelerde ve Rust'ta `#[deprecated]` ile kullanımdan kalkacak olarak işaretlenir.
+3. Bir güvenlik sorunu ya da veriye yönelik bir tehlike bu süre beklenmeden düzeltilebilir; sürüm notları bunu söyler.
+4. Düzeltmeleri yalnızca en son sürüm alır; eskilerine taşınmazlar ([SECURITY.tr.md](../SECURITY.tr.md) §1).
+
+### 6.5 En düşük Rust sürümü
+
+Workspace bunu belirtir (`rust-version`, şu an 1.97) CI ise güncel kararlı Rust ile derler; yani belirtilen sürüm ayrıca sınanmaz. Yükseltmek uyumu bozan bir değişiklik sayılmaz, ama yalnızca bir ara sürümde yapılır ve sürüm notlarında listelenir. Yalnızca Apeiron'u kendisi derleyenleri ilgilendirir.
+
+### 6.6 1.0 ne zaman gelir
+
+1.0 bir aşama değil, bir sözdür: proje sahibi işlemlerin, C ABI'nin ve eklenti API'sinin oldukları gibi korunabileceğine karar verince yayımlanır. O zamana kadar numaraları 0 ile başlar.
 
 ## 7. C ABI ve SDK katmanı
 

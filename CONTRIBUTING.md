@@ -81,6 +81,8 @@ Commits follow [Conventional Commits](https://www.conventionalcommits.org/):
 
 Example: `feat(core): add storage engine with packs, index and atomic refs`.
 
+A breaking change has `!` after its type (`feat!: …`) or a `BREAKING CHANGE:` line; [docs/API.md](docs/API.md) §6 says what counts as one.
+
 ## 6. Storage format changes
 
 The storage format is a public contract ([docs/FORMAT.md](docs/FORMAT.md)): data written today must stay readable.

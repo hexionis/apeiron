@@ -91,13 +91,57 @@ Cancellation is safe by construction: objects become visible only after they are
 
 ## 6. Versioning policy
 
-| Principle | Description | Status |
+This is the written policy for everything another program, a script or a stored backup may depend on. It says which version number covers what, what may change under it, and how a change is announced.
+
+### 6.1 Version numbers
+
+| What | Number | Now | Where it is |
+| --- | --- | --- | --- |
+| The program and its crates | SemVer, one number for all | See the latest release | `apeiron --version`, the Git tag |
+| The operations: their names, requests, results and error kinds, in Rust and as JSON | `major.minor` | 0.1 | `apeiron::API_VERSION`, `api_version` of `info`, `version` of the JSON schema |
+| The C ABI: its functions, types and codes | `major.minor` | 0.2 | `apeiron_abi_version()` ([SDK.md](SDK.md) §2) |
+| The plugin API | `major.minor.patch` | 0.2.0 | The package name in `plugin.wit` ([PLUGIN.md](PLUGIN.md) §2) |
+| The storage format | A whole number | 1 | `version` in a repository's `config` ([FORMAT.md](FORMAT.md)) |
+
+They move separately: a new release of the program usually changes none of the others.
+
+### 6.2 What may change
+
+A change is **breaking** when something that worked before stops working or means something else: a removed or renamed operation, field, function, command or option, a new required field, a changed default, or a changed exit code. Adding an operation, an optional field, an error kind, a command or an option is not breaking; programs must ignore result fields and handle error kinds they do not know.
+
+| What | Before 1.0 | From 1.0 |
 | --- | --- | --- |
-| Semantic versioning | The Rust API, the C ABI and each SDK follow SemVer | Planned |
-| Before 1.0 | Breaking changes are allowed between minor versions and are listed in release notes | Planned |
-| From 1.0 | Breaking changes only in a new major version, with a written compatibility policy | Planned |
-| Separate versions | The storage format ([FORMAT.md](FORMAT.md)), the C ABI and the plugin API have their own version numbers | Done: format version 1, C ABI 0.1, plugin API 0.2 |
-| Minimum Rust version | The workspace declares its minimum supported Rust version (currently 1.97) | Done |
+| Operations, Rust API, commands, options, exit codes ([CLI.md](CLI.md) §5) and `--json` output | A breaking change raises the minor version of the program, and that of the operations if they changed; a patch release has none | A breaking change only in a new major version |
+| C ABI | A breaking change and a new function both raise the minor version; an SDK refuses a library older than it needs | A breaking change raises the major version, a new function the minor one |
+| Plugin API | A plugin runs only on the version it was built for; new interfaces may be added to the same version if plugins built before still run | The same, and a breaking change only in a new major version |
+| Storage format | A repository written by any release stays readable by every later one; a change older programs cannot read raises the version | The same |
+| Settings, job and state files | Files written by an earlier release are read by a later one | The same |
+
+Not covered: text printed for people, the wording of messages, the pages and the terminal interface, the internal crates (every crate but `apeiron-rs`), and Cargo features or items marked as hidden.
+
+### 6.3 The storage format
+
+Backups outlive programs, so the format's promise is stricter and does not wait for 1.0:
+
+1. Data written today stays readable by every later release. Support for an old format version is never removed.
+2. A program that meets a format version it does not know refuses the repository and changes nothing (FORMAT.md §1).
+3. A new version is written in FORMAT.md before it is coded, and an existing repository is moved to it only when its owner asks.
+4. Going back to an older program is safe only while the format version is the same and the older program knows every rule in use, such as retention locks (FORMAT.md §16.4).
+
+### 6.4 Announcing and removing
+
+1. A breaking change is marked in its commit with `!` after the type or a `BREAKING CHANGE:` line (CONTRIBUTING.md §5), and listed in the release notes with what to do instead, before the release is published. The notes of releases up to 0.14.0 hold only a link to the changes.
+2. Where both can exist, the old way stays beside the new one for at least one minor release before 1.0, and until the next major version from 1.0 on. It is marked as deprecated in the documents and, in Rust, with `#[deprecated]`.
+3. A security problem or a danger to data may be fixed without that wait; the release notes say so.
+4. Only the latest release gets fixes; they are not carried back to older ones ([SECURITY.md](../SECURITY.md) §1).
+
+### 6.5 The minimum Rust version
+
+The workspace declares it (`rust-version`, now 1.97), and CI builds with the current stable Rust, so the declared version is not tested by itself. Raising it is not a breaking change, but happens only in a minor release and is listed in the release notes. It matters only to those who build Apeiron themselves.
+
+### 6.6 When 1.0 comes
+
+1.0 is a promise, not a stage: it is released when the owner decides that the operations, the C ABI and the plugin API can be kept as they are. Until then their numbers start with 0.
 
 ## 7. C ABI and SDK layer
 

@@ -171,7 +171,7 @@ Proje sahibi 2026-12-01'de belgelerin sonraya bıraktığı işlerin bu sırayla
 | 15 | Ağaçların ve arama sonuçlarının sayfa sayfa dönmesi ([API.tr.md](API.tr.md) §4) | Tamamlandı |
 | 16 | Senkron ve doğrulama kurallarının politika olması ([ARCHITECTURE.tr.md](ARCHITECTURE.tr.md)) | Tamamlandı |
 | 17 | Dışa aktarıcı eklentiler ve tür sürücülerinde önizleme ([PLUGIN.tr.md](PLUGIN.tr.md) §2.4, §2.5) | Tamamlandı; belgeler eklentisi PDF ve ofis dosyalarını önizler |
-| 18 | Yazılı bir sürümleme politikası ([API.tr.md](API.tr.md) §6) | Bekliyor |
+| 18 | Yazılı bir sürümleme politikası ([API.tr.md](API.tr.md) §6) | Tamamlandı |
 | 19 | Bayt bayt aynı `apeiron` ikilisi (§9, `0.6.0`) | Bekliyor |
 | 20 | macOS ve Windows'ta `apeiron mount` ([MOUNT.tr.md](MOUNT.tr.md) §5) | Bekliyor |
 | 21 | Go, C#, Java/Kotlin, Swift, JavaScript/TypeScript ve Zig SDK'ları ([SDK.tr.md](SDK.tr.md)) | Bekliyor |

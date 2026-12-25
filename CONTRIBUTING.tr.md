@@ -81,6 +81,8 @@ Commit'ler [Conventional Commits](https://www.conventionalcommits.org/) kuralın
 
 Örnek: `feat(core): add storage engine with packs, index and atomic refs`.
 
+Uyumu bozan bir değişiklikte türden sonra `!` (`feat!: …`) ya da bir `BREAKING CHANGE:` satırı olur; neyin böyle sayıldığını [docs/API.tr.md](docs/API.tr.md) §6 söyler.
+
 ## 6. Depolama formatı değişiklikleri
 
 Depolama formatı herkese açık bir sözleşmedir ([docs/FORMAT.tr.md](docs/FORMAT.tr.md)): bugün yazılan veri okunabilir kalmalıdır.

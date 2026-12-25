@@ -171,7 +171,7 @@ The owner asked on 2026-12-01 for the work items the documents leave for later, 
 | 15 | Trees and search results in pages ([API.md](API.md) §4) | Done |
 | 16 | Sync and verification rules as policy ([ARCHITECTURE.md](ARCHITECTURE.md)) | Done |
 | 17 | Exporter plugins and previews of type drivers ([PLUGIN.md](PLUGIN.md) §2.4, §2.5) | Done; the documents plugin previews PDF and office files |
-| 18 | A written versioning policy ([API.md](API.md) §6) | Waiting |
+| 18 | A written versioning policy ([API.md](API.md) §6) | Done |
 | 19 | A byte-identical `apeiron` binary (§9, `0.6.0`) | Waiting |
 | 20 | `apeiron mount` on macOS and Windows ([MOUNT.md](MOUNT.md) §5) | Waiting |
 | 21 | SDKs for Go, C#, Java/Kotlin, Swift, JavaScript/TypeScript and Zig ([SDK.md](SDK.md)) | Waiting |
