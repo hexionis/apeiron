@@ -1,0 +1,29 @@
+name: Reproducible
+
+# Builds the programs twice in different folders and compares them byte for
+# byte (SECURITY.md §4). Two release builds take long, so this runs only when
+# the dependencies or the way of building change, for a release, and by hand.
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    tags: ["v*"]
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - "crates/*/Cargo.toml"
+      - packaging/reproduce.sh
+      - .github/workflows/reproducible.yml
+      - .github/workflows/release.yml
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    # The system the Linux packages are built on.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: packaging/reproduce.sh

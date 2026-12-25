@@ -73,6 +73,8 @@ jobs:
             echo "commit $(git rev-parse HEAD)"
             echo "SOURCE_DATE_EPOCH $SOURCE_DATE_EPOCH"
             echo "RUSTFLAGS --remap-path-prefix=<checkout>=/build --remap-path-prefix=<CARGO_HOME>=/cargo --remap-path-prefix=<RUSTUP_HOME>=/rustup"
+            echo "build cargo build --locked --release -p apeiron-cli-rs -p apeiron-desktop-rs"
+            echo "system $(. /etc/os-release && echo "$PRETTY_NAME")"
             rustc -V
             cargo -V
             sha256sum target/release/apeiron target/release/ape | sed "s|target/release/||"

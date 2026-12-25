@@ -9,6 +9,12 @@ rust-version = "1.97"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/efe-clk/apeiron"
 
+# Names of internal symbols depend on the folders of the build, the code does
+# not: without them a release is the same byte for byte wherever it is built
+# (SECURITY.md §4).
+[profile.release]
+strip = "symbols"
+
 # Opening an encrypted repository runs Argon2id with 64 MiB of memory; without
 # optimization that takes seconds in debug builds and tests.
 [profile.dev.package.argon2]

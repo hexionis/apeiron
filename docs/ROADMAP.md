@@ -136,7 +136,7 @@ The owner asked on 2026-11-20 for these features, for personal developers and or
 | `0.3.0` | Developer presets: ready exclusion rules (`target/`, `node_modules/`, `.venv` …), `.gitignore` files on request (`--gitignore`, ADR-039 stays the default), dotfiles synced between devices with one command (ADR-054) | Done |
 | `0.4.0` | Ransomware early warning: an alarm when the share of changed files or their entropy jumps, and on request an immutable lock of the target ([CLI.md](CLI.md) §4.3) | Done |
 | `0.5.0` | Quotas per tenant and user, bandwidth limits ([VISION.md](VISION.md)), users made and closed through SCIM ([USERS.md](USERS.md) §2.1, §4.1, [TENANTS.md](TENANTS.md) §2.1) | Done |
-| `0.6.0` | Trust in releases: fuzzing of the format, reproducible builds, releases signed with Sigstore ([SECURITY.md](../SECURITY.md) §4) | Done, except that `apeiron` is not yet byte-identical between builds: Wasmtime's generated code differs |
+| `0.6.0` | Trust in releases: fuzzing of the format, reproducible builds, releases signed with Sigstore ([SECURITY.md](../SECURITY.md) §4) | Done; `apeiron` is byte-identical between builds only since item 19 of §10 |
 | `0.7.0` | Packages: Homebrew, AUR, winget, Chocolatey, Flathub, RPM and Nix, beside the `.deb` and `cargo install --git` ([GUIDE.md](GUIDE.md) §2.4) | Done for RPM, Homebrew and Nix; the AUR, Chocolatey and winget files are written for each release and wait for the owner's accounts; Flathub is not prepared |
 | `0.8.0` | `apeiron mount`: every snapshot as a read-only folder through FUSE (Linux, macOS) and ProjFS (Windows) ([MOUNT.md](MOUNT.md)) | Done for Linux; macOS and Windows are not built |
 | `0.9.0` | Importing restic and Borg repositories, and the large files of Git LFS ([CLI.md](CLI.md) §4.4, [GIT.md](GIT.md) §2.3) | Done |
@@ -172,7 +172,7 @@ The owner asked on 2026-12-01 for the work items the documents leave for later, 
 | 16 | Sync and verification rules as policy ([ARCHITECTURE.md](ARCHITECTURE.md)) | Done |
 | 17 | Exporter plugins and previews of type drivers ([PLUGIN.md](PLUGIN.md) §2.4, §2.5) | Done; the documents plugin previews PDF and office files |
 | 18 | A written versioning policy ([API.md](API.md) §6) | Done |
-| 19 | A byte-identical `apeiron` binary (§9, `0.6.0`) | Waiting |
+| 19 | A byte-identical `apeiron` binary (§9, `0.6.0`) | Done on Linux ([SECURITY.md](../SECURITY.md) §4) |
 | 20 | `apeiron mount` on macOS and Windows ([MOUNT.md](MOUNT.md) §5) | Waiting |
 | 21 | SDKs for Go, C#, Java/Kotlin, Swift, JavaScript/TypeScript and Zig ([SDK.md](SDK.md)) | Waiting |
 | 22 | Trying MySQL, ZFS, LVM and Kubernetes where this computer can ([CONSISTENT.md](CONSISTENT.md)) | Waiting |
