@@ -1,13 +1,15 @@
 //! Index files (FORMAT.md §8.2).
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::crypto::Keys;
 use crate::error::{Error, IoContext, Result};
 use crate::fsutil;
-use crate::id::{ID_LEN, ObjectId, parse_hex, to_hex};
-use crate::pack::{ENTRY_TAIL_LEN, FileHash, PackEntry};
+use crate::id::{ID_LEN, ObjectId, ObjectType, parse_hex, to_hex};
+use crate::pack::{Compression, ENTRY_TAIL_LEN, FileHash, PackEntry};
 
 const MAGIC: &[u8; 8] = b"APRNINDX";
 const VERSION: u16 = 1;
@@ -21,6 +23,166 @@ const FLAG_ENCRYPTED: u16 = 1;
 pub(crate) struct Location {
     pub(crate) pack: FileHash,
     pub(crate) entry: PackEntry,
+}
+
+/// Where every object is, in about 60 bytes each: a repository of a million
+/// files has two million objects.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Index {
+    packs: Vec<FileHash>,
+    /// Sorted by id. Shared by handles that loaded the same index files.
+    loaded: Arc<Vec<Packed>>,
+    /// Objects written since, which are few beside those.
+    added: HashMap<ObjectId, Packed>,
+}
+
+/// An entry of [`Index`]: a [`Location`] with its pack as a number.
+#[derive(Clone, Copy, Debug)]
+struct Packed {
+    id: ObjectId,
+    offset: u64,
+    stored_len: u32,
+    raw_len: u32,
+    pack: u32,
+    ty: ObjectType,
+    compression: Compression,
+}
+
+impl Index {
+    /// Lists every object of `files` once; the first place given counts.
+    pub(crate) fn new(files: Vec<IndexFile>) -> Self {
+        let mut packs = Vec::new();
+        let mut loaded = Vec::with_capacity(files.iter().map(|f| f.entries.len()).sum());
+        for file in files {
+            // Far fewer packs than fit in a u32 can exist: each has a file.
+            let first = packs.len() as u32;
+            packs.extend(file.packs);
+            loaded.extend(file.entries.into_iter().map(|mut e| {
+                e.pack += first;
+                e
+            }));
+        }
+        // Stable, and quick on lists that are sorted already.
+        loaded.sort_by_key(|e| e.id);
+        loaded.dedup_by_key(|e| e.id);
+        Index {
+            packs,
+            loaded: Arc::new(loaded),
+            added: HashMap::new(),
+        }
+    }
+
+    fn find(&self, id: &ObjectId) -> Option<&Packed> {
+        // Ids are hashes, so where one lies among them can be guessed.
+        let list = &self.loaded[..];
+        let guess = |id: &ObjectId| {
+            let first = u64::from_be_bytes(*id.as_bytes().first_chunk().unwrap_or(&[0; 8]));
+            ((u128::from(first) * list.len() as u128) >> 64) as usize
+        };
+        let (mut low, mut high) = (0, list.len());
+        if high > SEARCH_WHOLE {
+            let at = guess(id);
+            let mut step = 32;
+            low = at;
+            while low > 0 && list[low].id > *id {
+                low = low.saturating_sub(step);
+                step *= 2;
+            }
+            step = 32;
+            high = at;
+            while high < list.len() && list[high].id <= *id {
+                high = (high + step).min(list.len());
+                step *= 2;
+            }
+        }
+        match list[low..high].binary_search_by(|e| e.id.cmp(id)) {
+            Ok(at) => Some(&list[low + at]),
+            Err(_) => self.added.get(id),
+        }
+    }
+
+    fn location(&self, e: &Packed) -> Location {
+        Location {
+            pack: self.packs[e.pack as usize],
+            entry: PackEntry {
+                id: e.id,
+                ty: e.ty,
+                compression: e.compression,
+                offset: e.offset,
+                stored_len: e.stored_len,
+                raw_len: e.raw_len,
+            },
+        }
+    }
+
+    pub(crate) fn get(&self, id: &ObjectId) -> Option<Location> {
+        self.find(id).map(|e| self.location(e))
+    }
+
+    pub(crate) fn contains(&self, id: &ObjectId) -> bool {
+        self.find(id).is_some()
+    }
+
+    /// Every pack an object may lie in.
+    pub(crate) fn packs(&self) -> &[FileHash] {
+        &self.packs
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.loaded.len() + self.added.len()
+    }
+
+    /// Every object, those loaded in the order of their ids.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = Location> + '_ {
+        self.loaded
+            .iter()
+            .chain(self.added.values())
+            .map(|e| self.location(e))
+    }
+
+    /// Adds the objects of a new pack that are not listed yet.
+    pub(crate) fn add_pack(&mut self, pack: FileHash, entries: &[PackEntry]) {
+        let number = self.packs.len() as u32;
+        self.packs.push(pack);
+        for entry in entries {
+            if !self.contains(&entry.id) {
+                self.added.insert(entry.id, Packed::new(entry, number));
+            }
+        }
+    }
+}
+
+/// Lists up to this long are searched without a guess.
+const SEARCH_WHOLE: usize = 1024;
+
+impl Packed {
+    fn new(entry: &PackEntry, pack: u32) -> Self {
+        Packed {
+            id: entry.id,
+            offset: entry.offset,
+            stored_len: entry.stored_len,
+            raw_len: entry.raw_len,
+            pack,
+            ty: entry.ty,
+            compression: entry.compression,
+        }
+    }
+}
+
+/// The content of one index file.
+#[derive(Debug, Default)]
+pub(crate) struct IndexFile {
+    /// Every pack it covers, also one whose objects are all listed elsewhere.
+    pub(crate) packs: Vec<FileHash>,
+    /// Sorted by id.
+    entries: Vec<Packed>,
+}
+
+impl IndexFile {
+    pub(crate) fn locations(self) -> Vec<Location> {
+        let index = Index::new(vec![self]);
+        index.iter().collect()
+    }
 }
 
 /// Writes one index file covering `packs` and returns its path.
@@ -89,12 +251,12 @@ pub(crate) fn hash_from_file_name(path: &Path, extension: &str) -> Option<FileHa
 
 /// Reads an index file, verifying its hash and structure. An encrypted
 /// repository accepts only encrypted indexes and a plain one only plain ones.
-pub(crate) fn read_index(path: &Path, keys: &Keys) -> Result<Vec<Location>> {
+pub(crate) fn read_index(path: &Path, keys: &Keys) -> Result<IndexFile> {
     decode_index(path, &fs::read(path).at(path)?, keys)
 }
 
 /// Checks and decodes the bytes of the index file at `path`.
-pub(crate) fn decode_index(path: &Path, bytes: &[u8], keys: &Keys) -> Result<Vec<Location>> {
+pub(crate) fn decode_index(path: &Path, bytes: &[u8], keys: &Keys) -> Result<IndexFile> {
     let corrupt = |reason: &str| Error::corrupt(path, reason);
 
     let expected = hash_from_file_name(path, ".idx").ok_or_else(|| corrupt("bad file name"))?;
@@ -141,7 +303,7 @@ pub(crate) fn decode_index(path: &Path, bytes: &[u8], keys: &Keys) -> Result<Vec
         return Err(corrupt("entry count does not match index size"));
     }
 
-    let mut locations = Vec::with_capacity(entry_count as usize);
+    let mut entries = Vec::with_capacity(entry_count as usize);
     let mut previous: Option<ObjectId> = None;
     for raw in bytes[count_end..].as_chunks::<ENTRY_LEN>().0 {
         let id = ObjectId::from_bytes(raw[..ID_LEN].try_into().map_err(|_| corrupt("bad id"))?);
@@ -153,17 +315,17 @@ pub(crate) fn decode_index(path: &Path, bytes: &[u8], keys: &Keys) -> Result<Vec
             raw[ID_LEN..ID_LEN + 4]
                 .try_into()
                 .map_err(|_| corrupt("bad pack number"))?,
-        ) as usize;
-        let pack = *packs
-            .get(pack_no)
-            .ok_or_else(|| corrupt("pack number out of range"))?;
+        );
+        if pack_no as usize >= packs.len() {
+            return Err(corrupt("pack number out of range"));
+        }
         let tail = raw[ID_LEN + 4..]
             .try_into()
             .map_err(|_| corrupt("bad entry"))?;
         let entry = PackEntry::decode_tail(id, tail).ok_or_else(|| corrupt("bad entry"))?;
-        locations.push(Location { pack, entry });
+        entries.push(Packed::new(&entry, pack_no));
     }
-    Ok(locations)
+    Ok(IndexFile { packs, entries })
 }
 
 #[cfg(test)]
@@ -171,8 +333,6 @@ mod tests {
     use super::*;
     use crate::crypto::SecretKey;
     use crate::id::IdKey;
-    use crate::id::ObjectType;
-    use crate::pack::Compression;
 
     fn keys(encrypted: bool) -> Keys {
         Keys {
@@ -206,11 +366,57 @@ mod tests {
             ([2u8; 32], vec![entry(5, 16)]),
         ];
         let path = write_index(dir.path(), &dir.path().join("index"), &packs, keys).unwrap();
-        let locations = read_index(&path, keys).unwrap();
+        let locations = read_index(&path, keys).unwrap().locations();
         let ids: Vec<u8> = locations.iter().map(|l| l.entry.id.as_bytes()[0]).collect();
         assert_eq!(ids, [2, 5, 9]);
         assert_eq!(locations[1].pack, [2u8; 32]);
         assert_eq!(locations[2].entry, entry(9, 16));
+    }
+
+    #[test]
+    fn finds_every_object_of_many_files() {
+        let id = |i: u32| *blake3::hash(&i.to_le_bytes()).as_bytes();
+        let entry = |i: u32| PackEntry {
+            id: ObjectId::from_bytes(id(i)),
+            ..entry(0, u64::from(i))
+        };
+        let files = |ranges: &[std::ops::Range<u32>]| {
+            let mut files = Vec::new();
+            for (n, range) in ranges.iter().enumerate() {
+                let mut entries: Vec<_> =
+                    range.clone().map(|i| Packed::new(&entry(i), 1)).collect();
+                entries.sort_by_key(|e| e.id);
+                let packs = vec![[0xee; 32], [n as u8; 32]];
+                files.push(IndexFile { packs, entries });
+            }
+            files
+        };
+        // Small and large lists, which are searched differently, and objects
+        // that two files list.
+        for (ranges, total) in [
+            (&[0..10, 5..20][..], 20),
+            (&[0..9000, 8000..30_000], 30_000),
+        ] {
+            let mut index = Index::new(files(ranges));
+            assert_eq!(index.len(), total);
+            for i in 0..total as u32 {
+                let found = index.get(&ObjectId::from_bytes(id(i))).unwrap();
+                assert_eq!(found.entry, entry(i));
+                let first = ranges.iter().position(|r| r.contains(&i)).unwrap();
+                assert_eq!(found.pack, [first as u8; 32]);
+            }
+            for i in 100_000..101_000 {
+                assert!(!index.contains(&ObjectId::from_bytes(id(i))));
+            }
+            for edge in [[0; 32], [0xff; 32]] {
+                assert!(!index.contains(&ObjectId::from_bytes(edge)));
+            }
+            index.add_pack([9; 32], &[entry(1), entry(200_000)]);
+            assert_eq!(index.len(), total + 1);
+            assert_eq!(index.get(&entry(200_000).id).unwrap().pack, [9; 32]);
+            assert_eq!(index.get(&entry(1).id).unwrap().pack, [0; 32]);
+            assert_eq!(index.iter().count(), total + 1);
+        }
     }
 
     #[test]

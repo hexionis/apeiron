@@ -1,7 +1,8 @@
 //! Pack files (FORMAT.md §8.1).
 
+use std::cell::RefCell;
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::crypto::{BOX_OVERHEAD, Keys, SecretKey};
@@ -20,6 +21,7 @@ pub(crate) const ENTRY_LEN: usize = 52;
 /// Bytes of an entry after its id; shared with index entries.
 pub(crate) const ENTRY_TAIL_LEN: usize = ENTRY_LEN - ID_LEN;
 const ZSTD_LEVEL: i32 = 3;
+const FILE_BUFFER: usize = 256 * 1024;
 
 /// Writers start a new pack once the current one reaches this size.
 #[cfg(not(test))]
@@ -93,6 +95,61 @@ fn object_aad(id: &ObjectId, ty: ObjectType) -> [u8; ID_LEN + 1] {
     aad
 }
 
+/// An object as a pack stores it; its offset is set when it is written.
+pub(crate) struct Packed {
+    pub(crate) entry: PackEntry,
+    pub(crate) stored: Vec<u8>,
+}
+
+/// Compresses and encrypts objects. Keeping one saves setting up the
+/// compressor for each object, which takes longer than a small object does.
+#[derive(Default)]
+pub(crate) struct Packer {
+    compressor: Option<zstd::bulk::Compressor<'static>>,
+}
+
+impl Packer {
+    /// `raw` is the content that `id` was computed over.
+    pub(crate) fn pack(
+        &mut self,
+        keys: &Keys,
+        id: ObjectId,
+        ty: ObjectType,
+        raw: Vec<u8>,
+    ) -> Result<Packed> {
+        let raw_len = u32::try_from(raw.len()).map_err(|_| Error::ObjectTooLarge(raw.len()))?;
+        let encode = |e: std::io::Error| Error::Encode(e.to_string());
+        let compressor = match &mut self.compressor {
+            Some(compressor) => compressor,
+            None => self
+                .compressor
+                .insert(zstd::bulk::Compressor::new(ZSTD_LEVEL).map_err(encode)?),
+        };
+        let compressed = compressor.compress(&raw).map_err(encode)?;
+        let (compression, stored) = if compressed.len() < raw.len() {
+            (Compression::Zstd, compressed)
+        } else {
+            (Compression::None, raw)
+        };
+        let stored = match &keys.data {
+            Some(key) => key.seal(&object_aad(&id, ty), &stored)?,
+            None => stored,
+        };
+        Ok(Packed {
+            entry: PackEntry {
+                id,
+                ty,
+                compression,
+                offset: 0,
+                stored_len: u32::try_from(stored.len())
+                    .map_err(|_| Error::ObjectTooLarge(stored.len()))?,
+                raw_len,
+            },
+            stored,
+        })
+    }
+}
+
 /// Streams objects into a temporary pack file.
 pub(crate) struct PackWriter {
     file: BufWriter<File>,
@@ -119,7 +176,7 @@ impl PackWriter {
         header[8..10].copy_from_slice(&VERSION.to_le_bytes());
         header[10..12].copy_from_slice(&flags.to_le_bytes());
         let mut writer = PackWriter {
-            file: BufWriter::new(file),
+            file: BufWriter::with_capacity(FILE_BUFFER, file),
             tmp_path,
             data_key: keys.data.clone(),
             header,
@@ -145,35 +202,9 @@ impl PackWriter {
         Ok(())
     }
 
-    /// Appends an object. `raw` is the uncompressed content that `id` was computed over.
-    pub(crate) fn add(&mut self, id: ObjectId, ty: ObjectType, raw: &[u8]) -> Result<()> {
-        let raw_len = u32::try_from(raw.len()).map_err(|_| Error::ObjectTooLarge(raw.len()))?;
-        let compressed = zstd::bulk::compress(raw, ZSTD_LEVEL).at(&self.tmp_path)?;
-        let (compression, stored) = if compressed.len() < raw.len() {
-            (Compression::Zstd, compressed.as_slice())
-        } else {
-            (Compression::None, raw)
-        };
-        let sealed;
-        let stored = match &self.data_key {
-            Some(key) => {
-                sealed = key.seal(&object_aad(&id, ty), stored)?;
-                sealed.as_slice()
-            }
-            None => stored,
-        };
-        let entry = PackEntry {
-            id,
-            ty,
-            compression,
-            offset: self.len,
-            stored_len: u32::try_from(stored.len())
-                .map_err(|_| Error::ObjectTooLarge(stored.len()))?,
-            raw_len,
-        };
-        self.write(stored)?;
-        self.entries.push(entry);
-        Ok(())
+    /// Appends an object that a [`Packer`] made ready.
+    pub(crate) fn add_packed(&mut self, object: Packed) -> Result<()> {
+        self.add_stored(&object.entry, &object.stored)
     }
 
     /// Appends an object exactly as another pack stored it.
@@ -338,6 +369,10 @@ fn bad_entry(path: &Path) -> Error {
 /// Reads one object, decrypts and decompresses it and checks its id.
 pub(crate) fn read_object(path: &Path, entry: &PackEntry, keys: &Keys) -> Result<Vec<u8>> {
     let stored = read_stored_unchecked(path, entry)?;
+    if entry.compression == Compression::None && keys.data.is_none() {
+        check_object(path, entry, keys, &stored)?;
+        return Ok(stored);
+    }
     decode_stored(path, entry, keys, &stored)
 }
 
@@ -378,22 +413,70 @@ pub(crate) fn decode_stored(
     };
     let raw = match entry.compression {
         Compression::None => stored.to_vec(),
-        Compression::Zstd => zstd::bulk::decompress(stored, entry.raw_len as usize)
+        Compression::Zstd => decompress(stored, entry.raw_len as usize)
             .map_err(|e| Error::corrupt(path, format!("object {}: {e}", entry.id)))?,
     };
+    check_object(path, entry, keys, &raw)?;
+    Ok(raw)
+}
+
+/// Decompresses with one decompressor per thread: its memory is far larger
+/// than most objects, so making one for each took longer than its work.
+fn decompress(stored: &[u8], raw_len: usize) -> std::io::Result<Vec<u8>> {
+    thread_local! {
+        static SHARED: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+            const { RefCell::new(None) };
+    }
+    SHARED.with_borrow_mut(|shared| {
+        let decompressor = match shared {
+            Some(decompressor) => decompressor,
+            None => shared.insert(zstd::bulk::Decompressor::new()?),
+        };
+        decompressor.decompress(stored, raw_len)
+    })
+}
+
+/// Checks the length and id of an object's content.
+fn check_object(path: &Path, entry: &PackEntry, keys: &Keys, raw: &[u8]) -> Result<()> {
     if raw.len() != entry.raw_len as usize {
         return Err(Error::corrupt(
             path,
             format!("object {}: wrong length", entry.id),
         ));
     }
-    if keys.id.object_id(entry.ty, &raw) != entry.id {
+    if keys.id.object_id(entry.ty, raw) != entry.id {
         return Err(Error::corrupt(
             path,
             format!("object {}: hash mismatch", entry.id),
         ));
     }
-    Ok(raw)
+    Ok(())
+}
+
+/// Reads a pack once from its start to its end, gives each entry and its
+/// stored bytes to `f`, and returns the BLAKE3 hash of the file.
+pub(crate) fn read_all(
+    path: &Path,
+    keys: &Keys,
+    mut f: impl FnMut(&PackEntry, &[u8]) -> Result<()>,
+) -> Result<FileHash> {
+    let entries = read_table(path, keys)?;
+    let file = File::open(path).at(path)?;
+    let mut file = BufReader::with_capacity(FILE_BUFFER, file);
+    let mut hasher = blake3::Hasher::new();
+    let mut header = [0u8; HEADER_LEN as usize];
+    file.read_exact(&mut header).at(path)?;
+    hasher.update(&header);
+    let mut stored = Vec::new();
+    for entry in &entries {
+        // The table was checked to place entries one after another.
+        stored.resize(entry.stored_len as usize, 0);
+        file.read_exact(&mut stored).at(path)?;
+        hasher.update(&stored);
+        f(entry, &stored)?;
+    }
+    hasher.update_reader(file).at(path)?;
+    Ok(*hasher.finalize().as_bytes())
 }
 
 /// Checks that the file's BLAKE3 hash equals its name.
@@ -442,14 +525,11 @@ mod tests {
         objects: &[&[u8]],
     ) -> (FileHash, Vec<PackEntry>) {
         let mut writer = PackWriter::new(tmp, key).unwrap();
+        let mut packer = Packer::default();
         for data in objects {
-            writer
-                .add(
-                    key.id.object_id(ObjectType::Chunk, data),
-                    ObjectType::Chunk,
-                    data,
-                )
-                .unwrap();
+            let id = key.id.object_id(ObjectType::Chunk, data);
+            let packed = packer.pack(key, id, ObjectType::Chunk, data.to_vec());
+            writer.add_packed(packed.unwrap()).unwrap();
         }
         writer.finish(packs).unwrap()
     }
@@ -511,10 +591,11 @@ mod tests {
     #[test]
     fn dropped_writer_removes_tmp_file() {
         let (_dir, tmp, _packs) = setup();
-        let mut writer = PackWriter::new(&tmp, &plain_keys()).unwrap();
-        writer
-            .add(ObjectId::from_bytes([0; 32]), ObjectType::Chunk, b"x")
-            .unwrap();
+        let keys = plain_keys();
+        let mut writer = PackWriter::new(&tmp, &keys).unwrap();
+        let id = ObjectId::from_bytes([0; 32]);
+        let packed = Packer::default().pack(&keys, id, ObjectType::Chunk, b"x".to_vec());
+        writer.add_packed(packed.unwrap()).unwrap();
         drop(writer);
         assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
     }

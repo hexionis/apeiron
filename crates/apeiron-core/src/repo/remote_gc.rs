@@ -4,12 +4,14 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
 use super::gc::GcReport;
-use super::transfer::{missing_objects, pack_file, read_remote, remote_index, write_pack};
+use super::transfer::{
+    each_index, missing_objects, pack_file, read_remote_level, read_stored_many, write_pack,
+};
 use super::{CONFIG, INDEX, Repository, TMP};
 use crate::config::utc_datetime;
 use crate::error::{Error, Result};
 use crate::id::{ObjectId, ObjectType};
-use crate::index;
+use crate::index::{self, Location};
 use crate::lock::RepoLock;
 use crate::pack::{self, FileHash, PackEntry, PackWriter};
 use crate::remote::Store;
@@ -113,8 +115,25 @@ impl Repository {
     }
 
     fn collect_remote(&self, store: &dyn Store, dry_run: bool) -> Result<GcReport> {
+        // The packs the index files list, with their entries. A damaged index
+        // lists nothing; its packs are left alone.
+        let mut have: HashMap<ObjectId, Location> = HashMap::new();
+        let mut index_files = Vec::new();
+        let mut packs: HashMap<FileHash, Vec<PackEntry>> = HashMap::new();
+        let mut listed: HashSet<(FileHash, u64)> = HashSet::new();
+        each_index(store, &self.keys, |path, locations| {
+            index_files.push(path.to_owned());
+            for location in locations {
+                have.entry(location.entry.id).or_insert(location);
+                let entries = packs.entry(location.pack).or_default();
+                if listed.insert((location.pack, location.entry.offset)) {
+                    entries.push(location.entry);
+                }
+            }
+        })?;
+        drop(listed);
+
         // Live: everything the remote refs reach.
-        let have = remote_index(store, &self.keys)?;
         let mut live: HashSet<ObjectId> = HashSet::new();
         for name in store.list_refs()? {
             let Some(target) = store.read_ref(&name)? else {
@@ -123,7 +142,7 @@ impl Repository {
             let reached = missing_objects(
                 target,
                 |id| live.contains(id),
-                |id, ty| read_remote(store, &have, &self.keys, id, ty),
+                |level, found| read_remote_level(store, &have, &self.keys, level, found),
             )?;
             for (id, ty) in reached {
                 if ty == ObjectType::Chunk && !have.contains_key(&id) {
@@ -133,32 +152,6 @@ impl Repository {
             }
         }
 
-        // The packs the index files list, with their entries.
-        let mut index_files = Vec::new();
-        let mut packs: HashMap<FileHash, Vec<PackEntry>> = HashMap::new();
-        for name in store.list(INDEX)? {
-            if !name.ends_with(".idx") {
-                continue;
-            }
-            let path = format!("{INDEX}/{name}");
-            let Some(bytes) = store.read(&path)? else {
-                continue;
-            };
-            match index::decode_index(&store.location(&path), &bytes, &self.keys) {
-                Ok(locations) => {
-                    for location in locations {
-                        let entries = packs.entry(location.pack).or_default();
-                        if !entries.iter().any(|e| e.offset == location.entry.offset) {
-                            entries.push(location.entry);
-                        }
-                    }
-                }
-                // A damaged index lists nothing; its packs are left alone.
-                Err(Error::Corrupt { .. }) => continue,
-                Err(e) => return Err(e),
-            }
-            index_files.push(path);
-        }
         let mut packs: Vec<(FileHash, Vec<PackEntry>)> = packs.into_iter().collect();
         packs.sort_by_key(|(name, _)| *name);
 
@@ -178,11 +171,14 @@ impl Repository {
                 dead.push((name, entries));
             }
         }
-        let mut copies: Vec<(FileHash, PackEntry)> = Vec::new();
+        let mut copies: Vec<Location> = Vec::new();
         for (name, entries) in &dead {
             for entry in entries {
                 if live.contains(&entry.id) && covered.insert(entry.id) {
-                    copies.push((*name, *entry));
+                    copies.push(Location {
+                        pack: *name,
+                        entry: *entry,
+                    });
                 } else {
                     report.removed_objects += 1;
                     report.removed_bytes += u64::from(entry.stored_len);
@@ -197,22 +193,24 @@ impl Repository {
             return Ok(report);
         }
 
+        // As the packs hold them, so that near ones are read together; chunks
+        // first, as packs keep them apart from what describes them.
+        copies.sort_by_key(|c| (c.entry.ty != ObjectType::Chunk, c.pack, c.entry.offset));
         let mut writer: Option<PackWriter> = None;
         let mut written = Vec::new();
-        for (name, entry) in &copies {
-            let path = pack_file(name);
-            let stored = store.read_range(&path, entry.offset, u64::from(entry.stored_len))?;
+        read_stored_many(store, &copies, |location, stored, _| {
             let w = match &mut writer {
                 Some(w) => w,
                 None => writer.insert(PackWriter::new(&self.dir(TMP), &self.keys)?),
             };
-            w.add_stored(entry, &stored)?;
+            w.add_stored(&location.entry, stored)?;
             if w.len() >= pack::TARGET_SIZE
                 && let Some(w) = writer.take()
             {
                 written.push(write_pack(store, w)?);
             }
-        }
+            Ok(())
+        })?;
         if let Some(w) = writer.take() {
             written.push(write_pack(store, w)?);
         }

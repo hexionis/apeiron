@@ -23,6 +23,7 @@ mod lock;
 mod object;
 pub mod oplog;
 mod pack;
+mod pipeline;
 mod refs;
 mod remote;
 mod repo;

@@ -211,6 +211,8 @@ The core gives no meaning to the content of `meta`. For example, the backup serv
 
 A pack is a single file that stores many objects. The recommended size is 16–64 MiB (a writer preference, not a format rule).
 
+Any mix of object types is valid. The writer keeps chunks in some packs and blobs, trees and snapshots together in others, so that whatever walks the objects, such as garbage collection, reads few places; the few of a small batch go to the end of its last chunk pack. An unfinished chunk pack is always written before a pack of the other kind, so an object is on the disk after everything it refers to (section 15.5).
+
 ```text
 ┌──────────────────────────────┐
 │ Header (16 bytes)            │
@@ -274,7 +276,7 @@ An index answers "which object is in which pack, and where" without opening pack
 
 - Entries are sorted by `id` in ascending order.
 - File name = `BLAKE3(all bytes of the file)`, hex.
-- A reader merges all index files. If a pack is in no index (an interrupted write), the reader may read its entry table directly.
+- A reader merges all index files. If a pack is in no index (an interrupted write), the reader may read its entry table directly. A long write adds an index every so many packs, so that an interruption leaves few such packs, and the next writer lists those still there in an index of its own.
 - An index file that fails verification (its name does not match its bytes, or its structure is invalid) does not stop the repository from opening. The reader ignores it, reads the packs it covered as packs without an index, and reports the damaged file. A pack without an index whose name does not match its bytes is reported and skipped; its objects are unavailable until it is repaired from another copy.
 - The repair command writes one new index for every pack without a healthy index and then deletes the damaged index files. It never deletes a pack, unless it is given a copy (section 8.3).
 
@@ -601,18 +603,18 @@ A file is either completely there or not there at all. A remote that cannot do a
 
 1. Take the local repository lock shared (section 12). Read the remote `config`. If there is none, the remote is new: create its folders, write `keys/` and then `config`. A new remote must be empty apart from the folders of section 2; any other content stops the push. If its `id` differs from the local one, stop: it is another repository.
 2. Make the remote `keys/` equal to the local one: write missing key files first, then delete the ones removed locally.
-3. Read the remote index files; together they give the set of objects the remote has.
-4. Read the remote ref. If it points to a snapshot that is not the local ref's snapshot or one of its ancestors, stop with a conflict: the remote has history this copy does not, and must be pulled first.
+3. Read the remote ref. If it points to the local ref's snapshot, the push is done: the remote has everything that snapshot reaches (15.5). If it points to a snapshot that is not one of its ancestors, stop with a conflict: the remote has history this copy does not, and must be pulled first.
+4. Read the remote index files; together they give the set of objects the remote has.
 5. Walk the objects reachable from the local ref. An object the remote already has is not entered, because everything reachable from it is there too (15.5).
-6. Copy the missing objects as stored bytes, without decrypting them, each after everything it refers to, into new packs; write each pack, then an index of that pack alone, to the remote.
-7. Replace the remote ref, expecting the value read in step 4. A folder remote keeps a reflog like any repository; SFTP and S3 remotes keep none, and there the history of a ref is its chain of parent snapshots.
+6. Copy the missing objects as stored bytes, without decrypting them, each after everything it refers to, into new packs: chunks into some, blobs, trees and snapshots into others, or after the last chunks if they are few. Write each pack, then an index of that pack alone, to the remote; the pack of chunks being filled goes before a pack of the others.
+7. Replace the remote ref, expecting the value read in step 3. A folder remote keeps a reflog like any repository; SFTP and S3 remotes keep none, and there the history of a ref is its chain of parent snapshots.
 
 ### 15.4 Pull
 
 Pull runs the steps of push in the other direction, with the local repository as the target:
 
-1. Check that the remote `config` has the local `id`. Read the remote index files and the remote ref.
-2. Walk the objects reachable from the remote ref, reading tree and snapshot objects from the remote; objects the local repository has are not entered. Adjacent byte ranges of one pack are read together.
+1. Check that the remote `config` has the local `id`. Read the remote ref. If the local repository already has its snapshot, there is nothing to copy (15.5) and step 4 follows; otherwise read the remote index files.
+2. Walk the objects reachable from the remote ref, reading tree and snapshot objects from the remote; objects the local repository has are not entered. Near byte ranges of one pack are read together, and several ranges at once.
 3. Write the missing objects, each after what it refers to, into new local packs and their index (section 9.2).
 4. Move the local ref with compare and swap and a reflog line, but only forward. If the remote snapshot is an ancestor of the local one, nothing is done; if neither is an ancestor of the other, stop with a conflict. Keys are never pulled.
 
@@ -621,7 +623,7 @@ Pull runs the steps of push in the other direction, with the local repository as
 - Closure: if a copy has an object, it has every object reachable from it. Every writer stores an object after what it refers to, and push and pull do so across packs too, with push writing an index after each pack, so this holds at every moment, for packs without an index as well.
 - A remote ref is replaced only after every object it reaches is written on the remote, as in section 9.2.
 - Two programs pushing the same ref at once: the conditional replace lets one win; the other stops with a conflict and changes nothing.
-- An interrupted push or pull is simply run again. It goes on from the pack that was being written: at most that pack, up to about 32 MiB, is sent again, not one chunk. Objects sent for a ref that never moved take up space until garbage collection of that copy removes them.
+- An interrupted push or pull is simply run again. It goes on from the packs that were being written: at most those two, one of chunks and one of blobs, trees and snapshots, each up to about 32 MiB, are sent again. Objects sent for a ref that never moved take up space until garbage collection of that copy removes them.
 - Garbage collection of a remote copy is in 15.8.
 
 ### 15.6 Clone
@@ -639,8 +641,8 @@ A clone of an unencrypted remote copies no keys. Clone is the only operation tha
 
 Pushing or pulling every ref keeps a replica ([REPLICATION.md](REPLICATION.md)). It is the steps of push or pull for each ref in turn, sorted by name, with two differences:
 
-1. The remote `config` is checked, and its index files read, once for all refs. On a push, the objects written for one ref are added to that set, so a later ref does not copy them again.
-2. A ref refused because the other side has snapshots this copy does not (15.3 step 4, 15.4 step 4) is reported with the ref and the next ref is copied. Any other error stops them all, as for one ref.
+1. The remote `config` is checked once for all refs, and its index files are read at most once, when the first ref needs them. On a push, the objects written for one ref are added to that set, so a later ref does not copy them again.
+2. A ref refused because the other side has snapshots this copy does not (15.3 step 3, 15.4 step 4) is reported with the ref and the next ref is copied. Any other error stops them all, as for one ref.
 
 Push sends the local refs; pull takes the refs the remote lists. Neither deletes a ref the other side has. Every rule of 15.5 holds for each ref, so an interruption leaves each ref either where it was or where it was copied to.
 

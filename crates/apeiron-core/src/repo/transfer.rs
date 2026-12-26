@@ -1,8 +1,10 @@
 //! Remotes, push and pull (FORMAT.md §15).
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +23,19 @@ use crate::object::{Blob, EntryKind, Snapshot, Tree};
 use crate::pack::{self, FileHash, PackEntry, PackWriter};
 use crate::refs::validate_ref_name;
 use crate::remote::{self, Remote, Store};
+
+/// The most wanted from a remote in one go, unless one object is larger.
+const BATCH_LEN: u64 = 24 * 1024 * 1024;
+/// The most unwanted bytes read along with a batch.
+const BATCH_WASTE: u64 = 8 * 1024 * 1024;
+/// The longest range of a pack asked for at once, unless one object is
+/// longer; a store reads the ranges of a batch side by side.
+const RANGE_LEN: u64 = 4 * 1024 * 1024;
+/// Unwanted bytes between two objects of a pack that are read along with
+/// them, as another request costs more.
+const RANGE_GAP: u64 = 64 * 1024;
+/// Index files read in one go.
+const INDEX_BATCH: usize = 64;
 
 /// Called after each copied object with the totals so far; an error, such
 /// as [`Error::Cancelled`], stops the push or pull.
@@ -185,12 +200,16 @@ impl Repository {
             .into_iter()
             .filter(|n| n.ends_with(".idx"))
             .collect();
-        for name in &theirs {
-            let local = index_dir.join(name);
-            if !local.exists()
-                && let Some(data) = store.read(&format!("{INDEX}/{name}"))?
-            {
-                fsutil::write_durable_new(&path.join(TMP), &local, &data)?;
+        let new: Vec<String> = theirs
+            .iter()
+            .filter(|name| !index_dir.join(name).exists())
+            .map(|name| format!("{INDEX}/{name}"))
+            .collect();
+        for batch in new.chunks(INDEX_BATCH) {
+            for (name, data) in batch.iter().zip(store.read_files(batch)?) {
+                if let Some(data) = data {
+                    fsutil::write_durable_new(&path.join(TMP), &path.join(name), &data)?;
+                }
             }
         }
         for entry in fs::read_dir(&index_dir).at(&index_dir)? {
@@ -302,8 +321,7 @@ impl Repository {
             return Err(Error::RefNotFound(name.to_owned()));
         }
         self.prepare_remote(store)?;
-        let mut have = remote_index(store, &self.keys)?.into_keys().collect();
-        self.push_ref(store, name, &mut have, false, on_copy)
+        self.push_ref(store, name, &mut None, false, on_copy)
     }
 
     /// Pushes the ref `name` even though its history is not an extension of
@@ -328,17 +346,16 @@ impl Repository {
             });
         }
         self.prepare_remote(store)?;
-        let mut have = remote_index(store, &self.keys)?.into_keys().collect();
-        self.push_ref(store, name, &mut have, true, on_copy)
+        self.push_ref(store, name, &mut None, true, on_copy)
     }
 
-    /// Pushes every ref to `store`, reading its index once (FORMAT.md
+    /// Pushes every ref to `store`, reading its index at most once (FORMAT.md
     /// §15.7). A ref the remote has moved past is reported and the others
     /// are still pushed; any other error stops the push. `on_copy` gets the
     /// totals over all refs.
     pub fn push_all(&self, store: &dyn Store, on_copy: OnCopy<'_>) -> Result<Vec<RefOutcome>> {
         self.prepare_remote(store)?;
-        let mut have = remote_index(store, &self.keys)?.into_keys().collect();
+        let mut have = None;
         let mut done = Vec::new();
         let mut totals = (0, 0);
         for (name, _) in self.list_refs()? {
@@ -350,13 +367,13 @@ impl Repository {
         Ok(done)
     }
 
-    /// Pushes one ref; `have` holds the objects the remote has and gets
-    /// the ones copied.
+    /// Pushes one ref; `have` holds the objects the remote has, read when a
+    /// ref first needs them, and gets the ones copied.
     fn push_ref(
         &self,
         store: &dyn Store,
         name: &str,
-        have: &mut HashSet<ObjectId>,
+        have: &mut Option<HashSet<ObjectId>>,
         replace: bool,
         on_copy: OnCopy<'_>,
     ) -> Result<TransferReport> {
@@ -370,6 +387,7 @@ impl Repository {
             objects: 0,
             bytes: 0,
         };
+        // The remote has all this snapshot reaches (FORMAT.md §15.5).
         if previous == Some(local) {
             return Ok(report);
         }
@@ -387,54 +405,44 @@ impl Repository {
             }
         }
 
+        let have = match have {
+            Some(have) => have,
+            None => have.insert(remote_index(store, &self.keys)?.into_keys().collect()),
+        };
         let missing = missing_objects(
             local,
             |id| have.contains(id),
-            |id, ty| self.read_typed(id, ty),
+            |level, found| {
+                level
+                    .iter()
+                    .try_for_each(|(id, ty)| found(*id, *ty, &self.read_typed(id, *ty)?))
+            },
         )?;
-        let mut writer: Option<PackWriter> = None;
+        let mut packs = Outgoing {
+            repo: self,
+            store,
+            have,
+            chunks: None,
+            rest: None,
+            held: Vec::new(),
+            held_bytes: 0,
+        };
         for (id, ty) in missing {
             let location = self.index.get(&id).ok_or(Error::ObjectNotFound(id))?;
-            check_type(id, ty, location)?;
+            check_type(id, ty, &location)?;
             let path = pack::pack_path(&self.dir(PACKS), &location.pack);
             let stored = pack::read_stored(&path, &location.entry, &self.keys)?;
-            let w = match &mut writer {
-                Some(w) => w,
-                None => writer.insert(PackWriter::new(&self.dir(TMP), &self.keys)?),
-            };
-            w.add_stored(&location.entry, &stored)?;
             report.objects += 1;
             report.bytes += stored.len() as u64;
+            packs.add(location.entry, stored)?;
             on_copy(&report)?;
-            if w.len() >= pack::TARGET_SIZE
-                && let Some(w) = writer.take()
-            {
-                self.send_pack(store, w, have)?;
-            }
         }
-        if let Some(w) = writer.take() {
-            self.send_pack(store, w, have)?;
-        }
+        packs.finish()?;
         // A cleanup that began meanwhile may delete objects this push
         // counted on; the ref stays (FORMAT.md §15.8).
         super::remote_gc::check_gc_lock(store)?;
         store.swap_ref(name, previous, local)?;
         Ok(report)
-    }
-
-    /// Writes a pack and then an index of it to `store`. Objects are sent
-    /// after everything they refer to, so whatever is listed holds the rule
-    /// of FORMAT.md §15.5, and a push stopped here goes on from this pack.
-    fn send_pack(
-        &self,
-        store: &dyn Store,
-        writer: PackWriter,
-        have: &mut HashSet<ObjectId>,
-    ) -> Result<()> {
-        let pack = write_pack(store, writer)?;
-        have.extend(pack.1.iter().map(|e| e.id));
-        let (file, bytes) = index::encode_index(std::slice::from_ref(&pack), &self.keys)?;
-        store.write_new(&format!("{INDEX}/{file}"), &bytes)
     }
 
     /// Copies the objects the ref `name` reaches on `store` into this
@@ -446,16 +454,17 @@ impl Repository {
         on_copy: OnCopy<'_>,
     ) -> Result<TransferReport> {
         validate_ref_name(name)?;
-        let have = self.open_remote(store)?;
-        self.pull_ref(store, &have, name, on_copy)
+        self.check_remote(store)?;
+        self.pull_ref(store, &RemoteIndex::default(), name, on_copy)
     }
 
-    /// Pulls every ref of `store`, reading its index once (FORMAT.md
+    /// Pulls every ref of `store`, reading its index at most once (FORMAT.md
     /// §15.7). A ref this copy has moved past is reported and the others
     /// are still pulled; any other error stops the pull. `on_copy` gets the
     /// totals over all refs.
     pub fn pull_all(&mut self, store: &dyn Store, on_copy: OnCopy<'_>) -> Result<Vec<RefOutcome>> {
-        let have = self.open_remote(store)?;
+        self.check_remote(store)?;
+        let have = RemoteIndex::default();
         let mut done = Vec::new();
         let mut totals = (0, 0);
         for name in store.list_refs()? {
@@ -469,7 +478,7 @@ impl Repository {
     fn pull_ref(
         &mut self,
         store: &dyn Store,
-        have: &HashMap<ObjectId, Location>,
+        have: &RemoteIndex,
         name: &str,
         on_copy: OnCopy<'_>,
     ) -> Result<TransferReport> {
@@ -494,7 +503,7 @@ impl Repository {
                 } else {
                     Snapshot::decode(&read_remote(
                         store,
-                        have,
+                        have.get(store, &self.keys)?,
                         &self.keys,
                         id,
                         ObjectType::Snapshot,
@@ -525,7 +534,7 @@ impl Repository {
         on_copy: OnCopy<'_>,
     ) -> Result<Option<TransferReport>> {
         validate_ref_name(name)?;
-        let have = self.open_remote(store)?;
+        self.check_remote(store)?;
         let Some(remote) = store.read_ref(name)? else {
             return Ok(None);
         };
@@ -535,13 +544,20 @@ impl Repository {
             objects: 0,
             bytes: 0,
         };
-        self.copy_objects(store, &have, &mut report, on_copy)?;
+        self.copy_objects(store, &RemoteIndex::default(), &mut report, on_copy)?;
         Ok(Some(report))
     }
 
     /// Checks that `store` holds a copy of this repository and reads its
     /// index files.
     pub(super) fn open_remote(&self, store: &dyn Store) -> Result<HashMap<ObjectId, Location>> {
+        self.check_remote(store)?;
+        remote_index(store, &self.keys)
+    }
+
+    /// Checks that `store` holds a copy of this repository that is not being
+    /// cleaned, and takes its rules.
+    fn check_remote(&self, store: &dyn Store) -> Result<()> {
         super::remote_gc::check_gc_lock(store)?;
         match store.read(CONFIG)? {
             Some(bytes) => self.check_remote_config(store, &bytes)?,
@@ -552,15 +568,14 @@ impl Repository {
                 });
             }
         }
-        self.take_rules(store)?;
-        remote_index(store, &self.keys)
+        self.take_rules(store)
     }
 
     /// Copies what `report.snapshot` reaches and this repository lacks.
     fn copy_objects(
         &mut self,
         store: &dyn Store,
-        have: &HashMap<ObjectId, Location>,
+        have: &RemoteIndex,
         report: &mut TransferReport,
         on_copy: OnCopy<'_>,
     ) -> Result<()> {
@@ -570,43 +585,22 @@ impl Repository {
         let missing = missing_objects(
             report.snapshot,
             |id| self.contains(id),
-            |id, ty| read_remote(store, have, &self.keys, id, ty),
+            |level, found| {
+                let have = have.get(store, &self.keys)?;
+                read_remote_level(store, have, &self.keys, level, found)
+            },
         )?;
         let mut wanted: Vec<Location> = Vec::with_capacity(missing.len());
         for (id, ty) in missing {
-            let location = have.get(&id).ok_or(Error::ObjectNotFound(id))?;
-            check_type(id, ty, location)?;
-            wanted.push(*location);
+            wanted.push(*locate(have.get(store, &self.keys)?, id, ty)?);
         }
         let mut writer = self.writer();
-        let mut start = 0;
-        while start < wanted.len() {
-            let first = wanted[start];
-            let mut end = start + 1;
-            let mut len = u64::from(first.entry.stored_len);
-            while let Some(next) = wanted.get(end) {
-                if next.pack != first.pack
-                    || next.entry.offset != first.entry.offset + len
-                    || len >= pack::TARGET_SIZE
-                {
-                    break;
-                }
-                len += u64::from(next.entry.stored_len);
-                end += 1;
-            }
-            let path = pack_file(&first.pack);
-            let bytes = store.read_range(&path, first.entry.offset, len)?;
-            let from = store.location(&path);
-            for location in &wanted[start..end] {
-                let at = (location.entry.offset - first.entry.offset) as usize;
-                let stored = &bytes[at..at + location.entry.stored_len as usize];
-                writer.put_stored(&location.entry, stored, &from)?;
-                report.objects += 1;
-                report.bytes += stored.len() as u64;
-                on_copy(report)?;
-            }
-            start = end;
-        }
+        read_stored_many(store, &wanted, |location, stored, from| {
+            writer.put_stored(&location.entry, stored, from)?;
+            report.objects += 1;
+            report.bytes += stored.len() as u64;
+            on_copy(report)
+        })?;
         writer.finish()?;
         // Packs an interrupted run left are listed now, so that opening the
         // repository need not read them.
@@ -615,6 +609,13 @@ impl Repository {
             index::write_index(&self.dir(TMP), &self.dir(INDEX), &unlisted, &self.keys)?;
         }
         Ok(())
+    }
+
+    fn open_pack<'p>(&self, pack: &'p mut Option<PackWriter>) -> Result<&'p mut PackWriter> {
+        Ok(match pack {
+            Some(pack) => pack,
+            None => pack.insert(PackWriter::new(&self.dir(TMP), &self.keys)?),
+        })
     }
 
     /// Checks the remote `config`, or makes `store` a new copy of this
@@ -733,6 +734,87 @@ impl Repository {
     }
 }
 
+/// The packs of a push, laid out as those of a backup: chunks in some, and
+/// blobs, trees and snapshots together in others, or after the last chunks if
+/// they are few (FORMAT.md §15.3).
+struct Outgoing<'a> {
+    repo: &'a Repository,
+    store: &'a dyn Store,
+    /// The objects the remote has; only what was sent is added.
+    have: &'a mut HashSet<ObjectId>,
+    chunks: Option<PackWriter>,
+    rest: Option<PackWriter>,
+    /// What is not a chunk and not yet worth a pack of its own.
+    held: Vec<(PackEntry, Vec<u8>)>,
+    held_bytes: u64,
+}
+
+impl Outgoing<'_> {
+    fn add(&mut self, entry: PackEntry, stored: Vec<u8>) -> Result<()> {
+        if entry.ty == ObjectType::Chunk {
+            let pack = self.repo.open_pack(&mut self.chunks)?;
+            pack.add_stored(&entry, &stored)?;
+            if pack.len() >= pack::TARGET_SIZE {
+                self.send_chunks()?;
+            }
+            return Ok(());
+        }
+        if self.rest.is_none() {
+            self.held_bytes += stored.len() as u64;
+            self.held.push((entry, stored));
+            if self.held_bytes >= pack::TARGET_SIZE / 8 {
+                let pack = self.repo.open_pack(&mut self.rest)?;
+                for (entry, stored) in self.held.drain(..) {
+                    pack.add_stored(&entry, &stored)?;
+                }
+            }
+            return Ok(());
+        }
+        let pack = self.repo.open_pack(&mut self.rest)?;
+        pack.add_stored(&entry, &stored)?;
+        if pack.len() >= pack::TARGET_SIZE {
+            self.send_rest()?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        if !self.held.is_empty() {
+            let pack = self.repo.open_pack(&mut self.chunks)?;
+            for (entry, stored) in self.held.drain(..) {
+                pack.add_stored(&entry, &stored)?;
+            }
+        }
+        self.send_rest()
+    }
+
+    fn send_chunks(&mut self) -> Result<()> {
+        match self.chunks.take() {
+            Some(pack) => self.send(pack),
+            None => Ok(()),
+        }
+    }
+
+    /// The chunks go first, so that whatever is listed has everything it
+    /// refers to on the remote (FORMAT.md §15.5).
+    fn send_rest(&mut self) -> Result<()> {
+        self.send_chunks()?;
+        match self.rest.take() {
+            Some(pack) => self.send(pack),
+            None => Ok(()),
+        }
+    }
+
+    /// Writes a pack and then an index of it, so that a push stopped later
+    /// need not send it again.
+    fn send(&mut self, writer: PackWriter) -> Result<()> {
+        let pack = write_pack(self.store, writer)?;
+        self.have.extend(pack.1.iter().map(|e| e.id));
+        let (file, bytes) = index::encode_index(std::slice::from_ref(&pack), &self.repo.keys)?;
+        self.store.write_new(&format!("{INDEX}/{file}"), &bytes)
+    }
+}
+
 /// Copies the key files of `store` into the new repository at `path`,
 /// opens them with `secret` and writes the config last.
 fn prepare_clone(
@@ -764,29 +846,59 @@ fn prepare_clone(
     Ok(unlock)
 }
 
-/// The objects listed by the healthy index files of a remote. Damaged
-/// index files are skipped; their objects are copied again.
+/// The objects a remote has, read from its index files when first needed: a
+/// ref whose snapshot is here already needs none of them.
+#[derive(Default)]
+struct RemoteIndex(OnceCell<HashMap<ObjectId, Location>>);
+
+impl RemoteIndex {
+    fn get(&self, store: &dyn Store, keys: &Keys) -> Result<&HashMap<ObjectId, Location>> {
+        if let Some(have) = self.0.get() {
+            return Ok(have);
+        }
+        let read = remote_index(store, keys)?;
+        Ok(self.0.get_or_init(|| read))
+    }
+}
+
+/// The objects listed by the healthy index files of a remote.
 pub(super) fn remote_index(store: &dyn Store, keys: &Keys) -> Result<HashMap<ObjectId, Location>> {
     let mut have = HashMap::new();
-    for name in store.list(INDEX)? {
-        if !name.ends_with(".idx") {
-            continue;
+    each_index(store, keys, |_, locations| {
+        for location in locations {
+            have.entry(location.entry.id).or_insert(location);
         }
-        let path = format!("{INDEX}/{name}");
-        let Some(bytes) = store.read(&path)? else {
-            continue;
-        };
-        match index::decode_index(&store.location(&path), &bytes, keys) {
-            Ok(locations) => {
-                for location in locations {
-                    have.entry(location.entry.id).or_insert(location);
-                }
+    })?;
+    Ok(have)
+}
+
+/// Gives `each` the path and the entries of every healthy index file of a
+/// remote, sorted by name. Damaged ones are skipped; their objects are copied
+/// again.
+pub(super) fn each_index(
+    store: &dyn Store,
+    keys: &Keys,
+    mut each: impl FnMut(&str, Vec<Location>),
+) -> Result<()> {
+    let paths: Vec<String> = store
+        .list(INDEX)?
+        .into_iter()
+        .filter(|name| name.ends_with(".idx"))
+        .map(|name| format!("{INDEX}/{name}"))
+        .collect();
+    for batch in paths.chunks(INDEX_BATCH) {
+        for (path, bytes) in batch.iter().zip(store.read_files(batch)?) {
+            let Some(bytes) = bytes else {
+                continue;
+            };
+            match index::decode_index(&store.location(path), &bytes, keys) {
+                Ok(file) => each(path, file.locations()),
+                Err(Error::Corrupt { .. }) => continue,
+                Err(e) => return Err(e),
             }
-            Err(Error::Corrupt { .. }) => continue,
-            Err(e) => return Err(e),
         }
     }
-    Ok(have)
+    Ok(())
 }
 
 /// Reads a snapshot, tree or blob from a remote.
@@ -797,12 +909,137 @@ pub(super) fn read_remote(
     id: &ObjectId,
     ty: ObjectType,
 ) -> Result<Vec<u8>> {
-    let location = have.get(id).ok_or(Error::ObjectNotFound(*id))?;
-    check_type(*id, ty, location)?;
+    let location = locate(have, *id, ty)?;
     let path = pack_file(&location.pack);
     let entry = &location.entry;
     let stored = store.read_range(&path, entry.offset, u64::from(entry.stored_len))?;
     pack::decode_stored(&store.location(&path), entry, keys, &stored)
+}
+
+/// Where a remote keeps an object, which must have type `ty`.
+fn locate(have: &HashMap<ObjectId, Location>, id: ObjectId, ty: ObjectType) -> Result<&Location> {
+    let location = have.get(&id).ok_or(Error::ObjectNotFound(id))?;
+    check_type(id, ty, location)?;
+    Ok(location)
+}
+
+/// Reads snapshots, trees and blobs from a remote and gives each to `found`,
+/// in the order of the packs.
+pub(super) fn read_remote_level(
+    store: &dyn Store,
+    have: &HashMap<ObjectId, Location>,
+    keys: &Keys,
+    level: &[(ObjectId, ObjectType)],
+    found: Found<'_>,
+) -> Result<()> {
+    let mut wanted = Vec::with_capacity(level.len());
+    for (id, ty) in level {
+        wanted.push(*locate(have, *id, *ty)?);
+    }
+    // Sorted over the whole level, so that a batch is a stretch of packs.
+    wanted.sort_by_key(|l| (l.pack, l.entry.offset));
+    read_stored_many(store, &wanted, |location, stored, from| {
+        let entry = &location.entry;
+        found(
+            entry.id,
+            entry.ty,
+            &pack::decode_stored(from, entry, keys, stored)?,
+        )
+    })
+}
+
+/// Bytes of a pack read at once.
+struct Range {
+    pack: FileHash,
+    offset: u64,
+    len: u64,
+}
+
+impl Range {
+    /// The unwanted bytes read if the range also covers `next`; `None` if
+    /// `next` is better read on its own.
+    fn gap_before(&self, next: &Location) -> Option<u64> {
+        let end = self.offset.saturating_add(self.len);
+        let gap = next.entry.offset.checked_sub(end)?;
+        if next.pack != self.pack || gap > RANGE_GAP {
+            return None;
+        }
+        let len = self.len + gap + u64::from(next.entry.stored_len);
+        (len <= RANGE_LEN).then_some(gap)
+    }
+}
+
+/// Reads the stored bytes of `wanted` in batches and gives them to `each` in
+/// the order given, with the path of their pack. Near objects of a batch are
+/// read together wherever they are in it: a file's chunks and its blob are in
+/// different packs, so neighbours in `wanted` often are not in a pack.
+pub(super) fn read_stored_many(
+    store: &dyn Store,
+    wanted: &[Location],
+    mut each: impl FnMut(&Location, &[u8], &Arc<PathBuf>) -> Result<()>,
+) -> Result<()> {
+    let mut rest = wanted;
+    while !rest.is_empty() {
+        let mut total = 0;
+        let fit = rest
+            .iter()
+            .take_while(|l| {
+                total += u64::from(l.entry.stored_len);
+                total <= BATCH_LEN
+            })
+            .count();
+        let (batch, later) = rest.split_at(fit.max(1));
+        rest = later;
+
+        let mut by_place: Vec<usize> = (0..batch.len()).collect();
+        by_place.sort_by_key(|&i| (batch[i].pack, batch[i].entry.offset));
+        let mut ranges: Vec<Range> = Vec::new();
+        // For each object of the batch, the range that covers it.
+        let mut covered_by = vec![0; batch.len()];
+        let mut waste = 0;
+        for i in by_place {
+            let location = &batch[i];
+            let len = u64::from(location.entry.stored_len);
+            let gap = ranges
+                .last()
+                .and_then(|r| r.gap_before(location))
+                .filter(|gap| waste + gap <= BATCH_WASTE);
+            match (gap, ranges.last_mut()) {
+                (Some(gap), Some(range)) => {
+                    waste += gap;
+                    range.len += gap + len;
+                }
+                _ => ranges.push(Range {
+                    pack: location.pack,
+                    offset: location.entry.offset,
+                    len,
+                }),
+            }
+            covered_by[i] = ranges.len() - 1;
+        }
+
+        let asked: Vec<(String, u64, u64)> = ranges
+            .iter()
+            .map(|r| (pack_file(&r.pack), r.offset, r.len))
+            .collect();
+        let read = store.read_ranges(&asked)?;
+        let paths: Vec<Arc<PathBuf>> = asked
+            .iter()
+            .map(|(path, ..)| Arc::new(store.location(path)))
+            .collect();
+        for (location, i) in batch.iter().zip(covered_by) {
+            let at = (location.entry.offset - ranges[i].offset) as usize;
+            let stored = read
+                .get(i)
+                .and_then(|bytes| bytes.get(at..)?.get(..location.entry.stored_len as usize))
+                .ok_or_else(|| Error::Io {
+                    path: paths[i].to_path_buf(),
+                    source: std::io::ErrorKind::UnexpectedEof.into(),
+                })?;
+            each(location, stored, &paths[i])?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn pack_file(name: &FileHash) -> String {
@@ -849,15 +1086,43 @@ fn is_ancestor(
     Ok(false)
 }
 
+/// Takes the content of one object a walk asked for.
+pub(super) type Found<'a> = &'a mut dyn FnMut(ObjectId, ObjectType, &[u8]) -> Result<()>;
+
 /// The objects reachable from the snapshot `start` that the target does not
-/// have, with their expected types. An object the target has is not
-/// entered: everything it reaches is there too (FORMAT.md §15.5). `read`
-/// returns the content of a snapshot, tree or blob.
+/// have, with their expected types, each after everything it refers to and
+/// otherwise in the order a backup writes them. An object the target has is
+/// not entered: everything it reaches is there too (FORMAT.md §15.5). `read`
+/// gives the content of each snapshot, tree and blob of a list, in any order.
 pub(super) fn missing_objects(
     start: ObjectId,
     has: impl Fn(&ObjectId) -> bool,
-    read: impl Fn(&ObjectId, ObjectType) -> Result<Vec<u8>>,
+    mut read: impl FnMut(&[(ObjectId, ObjectType)], Found<'_>) -> Result<()>,
 ) -> Result<Vec<(ObjectId, ObjectType)>> {
+    if has(&start) {
+        return Ok(Vec::new());
+    }
+    // Read level by level, so that a remote is asked for many at once.
+    let mut references: HashMap<ObjectId, Vec<(ObjectId, ObjectType)>> = HashMap::new();
+    let mut asked = HashSet::from([start]);
+    let mut level = vec![(start, ObjectType::Snapshot)];
+    while !level.is_empty() {
+        let mut next = Vec::new();
+        read(&level, &mut |id, ty, data| {
+            let mut to = references_of(ty, data)?;
+            to.retain(|(id, _)| !has(id));
+            for (id, ty) in &to {
+                if *ty != ObjectType::Chunk && asked.insert(*id) {
+                    next.push((*id, *ty));
+                }
+            }
+            references.insert(id, to);
+            Ok(())
+        })?;
+        level = next;
+    }
+    drop(asked);
+
     let mut seen = HashSet::new();
     let mut missing = Vec::new();
     // An object is listed once everything it refers to is: `true` marks the
@@ -868,43 +1133,43 @@ pub(super) fn missing_objects(
             missing.push((id, ty));
             continue;
         }
-        if has(&id) || !seen.insert(id) {
+        if !seen.insert(id) {
             continue;
         }
         stack.push((id, ty, true));
-        match ty {
-            ObjectType::Snapshot => {
-                let snapshot = Snapshot::decode(&read(&id, ty)?)?;
-                stack.push((snapshot.tree, ObjectType::Tree, false));
-                stack.extend(
-                    snapshot
-                        .parents
-                        .iter()
-                        .map(|p| (*p, ObjectType::Snapshot, false)),
-                );
-            }
-            ObjectType::Tree => {
-                for entry in Tree::decode(&read(&id, ty)?)?.entries {
-                    match entry.kind {
-                        EntryKind::File { blob: Some(b), .. } => {
-                            stack.push((b, ObjectType::Blob, false));
-                        }
-                        EntryKind::Directory { tree } => {
-                            stack.push((tree, ObjectType::Tree, false));
-                        }
-                        EntryKind::File { blob: None, .. } | EntryKind::Symlink { .. } => {}
-                    }
-                }
-            }
-            ObjectType::Blob => {
-                for (chunk, _) in Blob::decode(&read(&id, ty)?)?.chunks {
-                    stack.push((chunk, ObjectType::Chunk, false));
-                }
-            }
-            ObjectType::Chunk => {}
+        if ty != ObjectType::Chunk {
+            let to = references.remove(&id).ok_or(Error::ObjectNotFound(id))?;
+            // The last one pushed is visited first.
+            stack.extend(to.into_iter().rev().map(|(id, ty)| (id, ty, false)));
         }
     }
     Ok(missing)
+}
+
+/// What an object refers to, in the order a backup writes it.
+fn references_of(ty: ObjectType, data: &[u8]) -> Result<Vec<(ObjectId, ObjectType)>> {
+    Ok(match ty {
+        ObjectType::Snapshot => {
+            let snapshot = Snapshot::decode(data)?;
+            let parents = snapshot.parents.iter().map(|p| (*p, ObjectType::Snapshot));
+            parents.chain([(snapshot.tree, ObjectType::Tree)]).collect()
+        }
+        ObjectType::Tree => Tree::decode(data)?
+            .entries
+            .into_iter()
+            .filter_map(|entry| match entry.kind {
+                EntryKind::File { blob, .. } => blob.map(|b| (b, ObjectType::Blob)),
+                EntryKind::Directory { tree } => Some((tree, ObjectType::Tree)),
+                EntryKind::Symlink { .. } => None,
+            })
+            .collect(),
+        ObjectType::Blob => Blob::decode(data)?
+            .chunks
+            .into_iter()
+            .map(|(chunk, _)| (chunk, ObjectType::Chunk))
+            .collect(),
+        ObjectType::Chunk => Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -1527,5 +1792,374 @@ mod tests {
         lock("2000-01-01T00:00:00Z");
         s.a.gc_remote(&store, false, None).unwrap();
         assert_eq!(store.read("locks/gc").unwrap(), None);
+    }
+
+    /// A folder remote that counts what is read from it.
+    struct Counting {
+        inner: FolderStore,
+        /// Calls that read ranges, ranges read, index files read.
+        counts: std::sync::Mutex<(usize, usize, usize)>,
+        /// The files written, in order.
+        written: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Counting {
+        fn open(path: &Path) -> Self {
+            Counting {
+                inner: FolderStore::open(path).unwrap(),
+                counts: Default::default(),
+                written: Default::default(),
+            }
+        }
+
+        /// The counts since the last call.
+        fn take(&self) -> (usize, usize, usize) {
+            std::mem::take(&mut *self.counts.lock().unwrap())
+        }
+    }
+
+    impl Store for Counting {
+        fn location(&self, path: &str) -> PathBuf {
+            self.inner.location(path)
+        }
+        fn read(&self, path: &str) -> Result<Option<Vec<u8>>> {
+            if path.starts_with(INDEX) {
+                self.counts.lock().unwrap().2 += 1;
+            }
+            self.inner.read(path)
+        }
+        fn read_range(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+            let mut counts = self.counts.lock().unwrap();
+            counts.0 += 1;
+            counts.1 += 1;
+            self.inner.read_range(path, offset, len)
+        }
+        fn read_ranges(&self, ranges: &[(String, u64, u64)]) -> Result<Vec<Vec<u8>>> {
+            let mut counts = self.counts.lock().unwrap();
+            counts.0 += 1;
+            counts.1 += ranges.len();
+            self.inner.read_ranges(ranges)
+        }
+        fn list(&self, dir: &str) -> Result<Vec<String>> {
+            self.inner.list(dir)
+        }
+        fn write_new(&self, path: &str, bytes: &[u8]) -> Result<()> {
+            self.written.lock().unwrap().push(path.to_owned());
+            self.inner.write_new(path, bytes)
+        }
+        fn create_dirs(&self, dirs: &[&str]) -> Result<()> {
+            self.inner.create_dirs(dirs)
+        }
+        fn delete(&self, path: &str) -> Result<()> {
+            self.inner.delete(path)
+        }
+        fn read_ref(&self, name: &str) -> Result<Option<ObjectId>> {
+            self.inner.read_ref(name)
+        }
+        fn list_refs(&self) -> Result<Vec<String>> {
+            self.inner.list_refs()
+        }
+        fn swap_ref(&self, name: &str, expected: Option<ObjectId>, new: ObjectId) -> Result<()> {
+            self.inner.swap_ref(name, expected, new)
+        }
+    }
+
+    /// Stores a snapshot of `files` files on `main`; returns every object in
+    /// the order a backup writes them.
+    fn commit_files(repo: &mut Repository, files: u64, len: usize) -> Vec<ObjectId> {
+        let mut order = Vec::new();
+        let mut entries = Vec::new();
+        let mut w = repo.writer();
+        for i in 0..files {
+            // `noise` gives an even seed and the next one the same bytes.
+            let data = noise(len, 101 + 2 * i);
+            let (size, blob) = w.put_file(data.as_slice()).unwrap();
+            let chunks = w.put_chunks(data.as_slice()).unwrap();
+            order.extend(chunks.into_iter().map(|(id, _)| id));
+            order.extend(blob);
+            entries.push(TreeEntry {
+                name: format!("{i:04}").into_bytes(),
+                kind: EntryKind::File { size, blob },
+                mode: None,
+                mtime: None,
+                uid: None,
+                gid: None,
+                xattrs: vec![],
+            });
+        }
+        let tree = w.put_tree(&Tree { entries }).unwrap();
+        let snapshot = w
+            .put_snapshot(&Snapshot {
+                tree,
+                parents: vec![],
+                time: Time {
+                    seconds: 1_700_000_000,
+                    nanos: 0,
+                },
+                author: None,
+                host: None,
+                message: None,
+                meta: vec![],
+            })
+            .unwrap();
+        w.finish().unwrap();
+        repo.update_ref("main", None, Some(snapshot)).unwrap();
+        order.extend([tree, snapshot]);
+        order
+    }
+
+    /// The packs of the copy at `path`, each with its objects in order.
+    fn packs_of(path: &Path, keys: &Keys) -> HashMap<FileHash, Vec<PackEntry>> {
+        let store = FolderStore::open(path).unwrap();
+        let mut packs: HashMap<FileHash, Vec<PackEntry>> = HashMap::new();
+        for location in remote_index(&store, keys).unwrap().into_values() {
+            packs.entry(location.pack).or_default().push(location.entry);
+        }
+        for entries in packs.values_mut() {
+            entries.sort_by_key(|e| e.offset);
+        }
+        packs
+    }
+
+    #[test]
+    fn copies_hold_objects_in_the_order_of_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, remote, path) = (
+            dir.path().join("a"),
+            dir.path().join("remote"),
+            dir.path().join("b"),
+        );
+        let mut a = init(&from, true);
+        let order = commit_files(&mut a, 2, 100 * 1024);
+        push(&a, &remote).unwrap();
+        let store = Counting::open(&remote);
+        Repository::clone_from(&store, &path, Some(PASSWORD), &mut |_| Ok(())).unwrap();
+        for copy in [&from, &remote, &path] {
+            // A small backup is one pack: the chunks, then what describes
+            // them, each in the order of the backup.
+            let packs = packs_of(copy, &a.keys);
+            assert_eq!(packs.len(), 1);
+            let entries: Vec<PackEntry> = packs.into_values().flatten().collect();
+            let chunks = entries.iter().take_while(|e| e.ty == ObjectType::Chunk);
+            let chunks: HashSet<ObjectId> = chunks.map(|e| e.id).collect();
+            assert!(chunks.len() > 2);
+            let (first, then): (Vec<ObjectId>, Vec<ObjectId>) =
+                order.iter().partition(|id| chunks.contains(id));
+            let ids: Vec<ObjectId> = entries.iter().map(|e| e.id).collect();
+            assert_eq!(ids, [first, then].concat());
+        }
+    }
+
+    #[test]
+    fn a_push_sends_chunks_before_the_packs_that_describe_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = init(&dir.path().join("a"), true);
+        let order = commit_files(&mut a, 700, 1000);
+        let place: HashMap<ObjectId, usize> =
+            order.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        let remote = dir.path().join("remote");
+        let store = Counting::open(&remote);
+        a.push(&store, "main", &mut |_| Ok(())).unwrap();
+        let packs = packs_of(&remote, &a.keys);
+
+        let written = store.written.lock().unwrap().clone();
+        let written: Vec<&String> = written
+            .iter()
+            .filter(|p| p.starts_with(PACKS) || p.starts_with(INDEX))
+            .collect();
+        let mut sent = HashSet::new();
+        let mut last = (None, None);
+        let mut without_chunks = 0;
+        // Each pack is followed by its index, and at that moment the remote
+        // has everything the objects of the pack refer to.
+        for pair in written.chunks(2) {
+            assert!(pair[0].starts_with(PACKS) && pair[1].starts_with(INDEX));
+            let (_, entries) = packs
+                .iter()
+                .find(|(name, _)| pack_file(name) == *pair[0])
+                .unwrap();
+            for entry in entries {
+                let data = a.read_typed(&entry.id, entry.ty).unwrap();
+                for (to, _) in references_of(entry.ty, &data).unwrap() {
+                    assert!(sent.contains(&to));
+                }
+                sent.insert(entry.id);
+                let last = match entry.ty {
+                    ObjectType::Chunk => &mut last.0,
+                    _ => &mut last.1,
+                };
+                let at = Some(place[&entry.id]);
+                assert!(at > *last, "an object is out of order");
+                *last = at;
+            }
+            if entries.iter().all(|e| e.ty != ObjectType::Chunk) {
+                without_chunks += 1;
+            } else {
+                assert!(entries.iter().all(|e| e.ty == ObjectType::Chunk));
+            }
+        }
+        assert_eq!(sent.len(), order.len());
+        assert!(without_chunks > 0 && packs.len() > without_chunks + 1);
+
+        // Blobs and chunks are in different packs, yet a clone asks for few
+        // ranges.
+        store.take();
+        let path = dir.path().join("b");
+        let (b, _) =
+            Repository::clone_from(&store, &path, Some(PASSWORD), &mut |_| Ok(())).unwrap();
+        assert!(b.verify().unwrap().is_ok());
+        let (calls, ranges, _) = store.take();
+        assert_eq!(calls, 4);
+        assert!(ranges <= 3 * packs.len(), "{ranges} ranges");
+    }
+
+    #[test]
+    fn many_small_files_take_few_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = init(&dir.path().join("a"), true);
+        let objects = commit_files(&mut a, 100, 1000).len();
+        let remote = dir.path().join("remote");
+        push(&a, &remote).unwrap();
+        let store = Counting::open(&remote);
+        let path = dir.path().join("b");
+        let (b, reports) =
+            Repository::clone_from(&store, &path, Some(PASSWORD), &mut |_| Ok(())).unwrap();
+        assert_eq!(reports[0].1.objects, objects as u64);
+        assert!(b.verify().unwrap().is_ok());
+        // The snapshot, the tree, the blobs, then all of them with the
+        // chunks: each is one read, not one per file.
+        let (calls, ranges, _) = store.take();
+        assert_eq!((calls, ranges), (4, 4));
+
+        a.gc_remote(&store, true, None).unwrap();
+        let (calls, ranges, _) = store.take();
+        assert_eq!((calls, ranges), (3, 3));
+    }
+
+    #[test]
+    fn ranges_join_near_objects_of_one_pack_and_stay_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = ([1; 32], [2; 32]);
+        let store = Counting::open(dir.path());
+        let len = RANGE_LEN as usize + 1000;
+        for (pack, byte) in [(one, 1u8), (two, 2)] {
+            let path = dir.path().join(pack_file(&pack));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, vec![byte; len]).unwrap();
+        }
+        let at = |pack, offset, stored_len| Location {
+            pack,
+            entry: PackEntry {
+                id: ObjectId::from_bytes([0; 32]),
+                ty: ObjectType::Chunk,
+                compression: pack::Compression::None,
+                offset,
+                stored_len,
+                raw_len: stored_len,
+            },
+        };
+        let gap = RANGE_GAP;
+        let ranges = |wanted: &[Location]| {
+            let mut read = Vec::new();
+            read_stored_many(&store, wanted, |l, stored, _| {
+                assert!(stored.iter().all(|b| *b == l.pack[0]));
+                read.push((l.entry.offset, stored.len() as u32));
+                Ok(())
+            })
+            .unwrap();
+            let asked: Vec<_> = wanted
+                .iter()
+                .map(|l| (l.entry.offset, l.entry.stored_len))
+                .collect();
+            assert_eq!(read, asked);
+            store.take().1
+        };
+        assert_eq!(ranges(&[]), 0);
+        assert_eq!(ranges(&[at(one, 10, 5), at(one, 15, 5)]), 1);
+        assert_eq!(ranges(&[at(one, 10, 5), at(one, 15 + gap, 5)]), 1);
+        assert_eq!(ranges(&[at(one, 10, 5), at(one, 16 + gap, 5)]), 2);
+        // Also when others lie between them in the list, but not over packs
+        // or past the longest range.
+        let mixed = [at(one, 15, 5), at(two, 0, 5), at(one, 10, 5), at(two, 5, 5)];
+        assert_eq!(ranges(&mixed), 2);
+        assert_eq!(ranges(&[at(one, 10, 5), at(two, 15, 5)]), 2);
+        let most = RANGE_LEN as u32;
+        assert_eq!(ranges(&[at(one, 0, most), at(one, RANGE_LEN, 5)]), 2);
+        assert_eq!(ranges(&[at(one, 0, most + 1000)]), 1);
+        // A pack that ends too early is an error.
+        let short = [at(one, len as u64 - 1, 2)];
+        assert!(read_stored_many(&store, &short, |_, _, _| Ok(())).is_err());
+        // Ten long ones do not fit one batch.
+        store.take();
+        let long: Vec<Location> = (0..10).map(|_| at(one, 0, most)).collect();
+        read_stored_many(&store, &long, |_, _, _| Ok(())).unwrap();
+        assert_eq!(store.take(), (2, 10, 0));
+    }
+
+    #[test]
+    fn refs_that_are_equal_cost_no_index_but_still_take_keys_and_rules() {
+        let Setup {
+            _dir,
+            root,
+            mut a,
+            first,
+        } = setup(true);
+        let remote = root.join("remote");
+        push(&a, &remote).unwrap();
+        let store = Counting::open(&remote);
+        let path = root.join("b");
+        let (mut b, _) =
+            Repository::clone_from(&store, &path, Some(PASSWORD), &mut |_| Ok(())).unwrap();
+        store.take();
+
+        // Push: a new key and a new rule arrive.
+        a.add_password("second").unwrap();
+        a.add_retention_rule("archive/*", 30).unwrap();
+        a.push(&store, "main", &mut |_| Ok(())).unwrap();
+        assert_eq!(
+            store.list(KEYS).unwrap().len(),
+            a.list_keys().unwrap().len()
+        );
+        assert_eq!(store.list(RETENTION).unwrap().len(), 1);
+        a.add_legal_hold("case/*", "a case").unwrap();
+        a.push_all(&store, &mut |_| Ok(())).unwrap();
+        assert_eq!(store.list(HOLDS).unwrap().len(), 1);
+        assert_eq!(store.take(), (0, 0, 0));
+
+        // Pull and fetch take them.
+        let report = b.pull(&store, "main", &mut |_| Ok(())).unwrap();
+        assert_eq!((report.snapshot, report.objects), (first, 0));
+        assert_eq!(b.retention_rules().unwrap().len(), 1);
+        assert_eq!(b.legal_holds().unwrap().len(), 1);
+        a.add_retention_rule("other/*", 30).unwrap();
+        a.push(&store, "main", &mut |_| Ok(())).unwrap();
+        let report = b.fetch(&store, "main", &mut |_| Ok(())).unwrap().unwrap();
+        assert_eq!((report.snapshot, report.objects), (first, 0));
+        assert_eq!(b.retention_rules().unwrap().len(), 2);
+        b.pull_all(&store, &mut |_| Ok(())).unwrap();
+        assert_eq!(store.take(), (0, 0, 0));
+
+        // Objects fetched before only need the ref to move.
+        let second = commit(&mut a, b"second", Some(first));
+        a.push(&store, "main", &mut |_| Ok(())).unwrap();
+        b.fetch(&store, "main", &mut |_| Ok(())).unwrap();
+        assert!(store.take().2 > 0);
+        let report = b.pull(&store, "main", &mut |_| Ok(())).unwrap();
+        assert_eq!((report.snapshot, report.previous), (second, Some(first)));
+        assert_eq!(store.take(), (0, 0, 0));
+        assert_eq!(b.read_ref("main").unwrap(), Some(second));
+        assert_eq!(content(&b, &second), b"second");
+
+        // Equal refs do not get past a cleanup or another repository.
+        let now = utc_datetime(std::time::SystemTime::now());
+        store
+            .write_new("locks/gc", format!("{now} there\n").as_bytes())
+            .unwrap();
+        for result in [
+            a.push(&store, "main", &mut |_| Ok(())),
+            b.pull(&store, "main", &mut |_| Ok(())),
+        ] {
+            assert!(matches!(result, Err(Error::RemoteCleaning(_))));
+        }
     }
 }

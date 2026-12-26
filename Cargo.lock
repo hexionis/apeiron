@@ -331,6 +331,7 @@ name = "apeiron-remote-rs"
 version = "0.14.0"
 dependencies = [
  "apeiron-core-rs",
+ "futures-util",
  "getrandom 0.4.3",
  "object_store",
  "reqwest",
@@ -407,6 +408,7 @@ name = "apeiron-services-rs"
 version = "0.14.0"
 dependencies = [
  "apeiron-core-rs",
+ "apeiron-sys-rs",
  "flate2",
  "ignore",
  "plist",
@@ -8674,6 +8676,7 @@ dependencies = [
  "once_cell",
  "postcard",
  "pulley-interpreter",
+ "rayon",
  "rustix",
  "semver",
  "serde",

@@ -14,3 +14,6 @@ pub use peer::{PeerStore, Swap, WireError, fingerprint};
 pub use rclone::RcloneStore;
 pub use s3::S3Store;
 pub use sftp::{SftpStore, SshOptions};
+
+/// Requests on the way at once when several things are read.
+const MAX_REQUESTS: usize = 16;

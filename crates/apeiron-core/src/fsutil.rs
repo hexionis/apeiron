@@ -18,6 +18,20 @@ pub(crate) fn checkpoint() -> io::Result<()> {
 #[cfg(test)]
 pub(crate) use crate::fault::checkpoint;
 
+/// Starts a thread that writes for this one. In tests it shares the fault
+/// that is armed here.
+pub(crate) fn spawn<T: Send + 'static>(
+    name: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<std::thread::JoinHandle<T>> {
+    #[cfg(test)]
+    let f = crate::fault::shared(f);
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(f)
+        .map_err(crate::error::Error::Output)
+}
+
 pub(crate) fn random_name() -> Result<String> {
     Ok(to_hex(&random_bytes::<16>()?))
 }

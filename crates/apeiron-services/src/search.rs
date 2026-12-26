@@ -159,6 +159,7 @@ pub fn search_with(
         walked: HashSet::new(),
         reported: HashSet::new(),
         texts: HashMap::new(),
+        buffers: Default::default(),
         out: SearchOutcome {
             hits: Vec::new(),
             truncated: false,
@@ -304,6 +305,8 @@ struct Searcher<'a> {
     reported: HashSet<(Name, Version)>,
     /// What each file content holds, by blob.
     texts: HashMap<ObjectId, Text>,
+    /// Kept from file to file: a content and its lowercase form.
+    buffers: (Vec<u8>, Vec<u8>),
     out: SearchOutcome,
     ctl: &'a Control,
 }
@@ -421,12 +424,13 @@ impl Searcher<'_> {
                 self.out.skipped += 1;
                 Text::TooLarge
             } else {
-                let mut data = Vec::new();
-                self.repo.read_file(&blob, &mut data)?;
+                let (data, lower) = &mut self.buffers;
+                data.clear();
+                self.repo.read_file(&blob, &mut *data)?;
                 match extractor {
-                    None => Text::Found(find_line(&data, needle)),
-                    Some(e) => match e.extract(&entry.name, &data) {
-                        Ok(Some(text)) => Text::Found(find_line(text.as_bytes(), needle)),
+                    None => Text::Found(find_line(data, needle, lower)),
+                    Some(e) => match e.extract(&entry.name, data) {
+                        Ok(Some(text)) => Text::Found(find_line(text.as_bytes(), needle, lower)),
                         Ok(None) => Text::Found(None),
                         Err(_) => {
                             self.out.unreadable += 1;
@@ -445,12 +449,22 @@ impl Searcher<'_> {
 }
 
 /// The first line of a text file holding `needle` (lowercase); `None` for a
-/// file that is not text (SEARCH.md §3).
-fn find_line(data: &[u8], needle: &str) -> Option<TextLine> {
+/// file that is not text (SEARCH.md §3). `lower` is room to work in.
+fn find_line(data: &[u8], needle: &str, lower: &mut Vec<u8>) -> Option<TextLine> {
     if data.contains(&0) {
         return None;
     }
     let text = std::str::from_utf8(data).ok()?;
+    // Most files hold it nowhere, and one look at all of it is far quicker
+    // than one at each line. Other letters may change their length.
+    if data.is_ascii() {
+        lower.clear();
+        lower.extend_from_slice(data);
+        lower.make_ascii_lowercase();
+        if !std::str::from_utf8(lower).is_ok_and(|l| l.contains(needle)) {
+            return None;
+        }
+    }
     text.lines().enumerate().find_map(|(i, line)| {
         line.to_lowercase().contains(needle).then(|| TextLine {
             number: i as u64 + 1,
@@ -547,7 +561,11 @@ mod tests {
 
     #[test]
     fn text_lines() {
-        let line = find_line(b"first\nSecond Line\r\nsecond again\n", "second");
+        let line = find_line(
+            b"first\nSecond Line\r\nsecond again\n",
+            "second",
+            &mut Vec::new(),
+        );
         assert_eq!(
             line,
             Some(TextLine {
@@ -555,7 +573,10 @@ mod tests {
                 text: "Second Line".to_owned()
             })
         );
-        assert_eq!(find_line(b"bin\0ary second", "second"), None);
-        assert_eq!(find_line(&[0xff, b's'], "s"), None);
+        assert_eq!(
+            find_line(b"bin\0ary second", "second", &mut Vec::new()),
+            None
+        );
+        assert_eq!(find_line(&[0xff, b's'], "s", &mut Vec::new()), None);
     }
 }

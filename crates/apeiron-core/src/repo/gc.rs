@@ -1,6 +1,6 @@
 //! Garbage collection (FORMAT.md §13).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -86,7 +86,7 @@ impl Repository {
         for (path, entries) in &dead {
             for entry in entries {
                 if live.contains(&entry.id) && covered.insert(entry.id) {
-                    copies.push((path.clone(), *entry));
+                    copies.push((path, *entry));
                 } else {
                     report.removed_objects += 1;
                     report.removed_bytes += u64::from(entry.stored_len);
@@ -135,9 +135,13 @@ impl Repository {
             }
         }
         fsutil::sync_dir(&self.dir(INDEX))?;
+        let mut folders = BTreeSet::new();
         for (path, _) in &dead {
             remove(path)?;
-            fsutil::sync_dir(fsutil::parent_of(path))?;
+            folders.insert(fsutil::parent_of(path));
+        }
+        for folder in folders {
+            fsutil::sync_dir(folder)?;
         }
         self.clean_all_tmp()?;
         self.reload_index()?;
@@ -176,6 +180,7 @@ impl Repository {
         }
 
         let mut live = HashSet::new();
+        let mut blobs = Vec::new();
         while let Some((id, ty)) = stack.pop() {
             if !live.insert(id) {
                 continue;
@@ -198,11 +203,20 @@ impl Repository {
                     }
                 }
                 ObjectType::Blob => {
-                    for (chunk, _) in self.read_blob(&id)?.chunks {
-                        stack.push((chunk, ObjectType::Chunk));
-                    }
+                    let at = self.index.get(&id).map(|l| (l.pack, l.entry.offset));
+                    blobs.push((at.ok_or(Error::ObjectNotFound(id))?, id));
                 }
-                ObjectType::Chunk => match self.index.get(&id) {
+                ObjectType::Chunk => {}
+            }
+        }
+        // There is one for each file: read in the order they lie on the disk.
+        blobs.sort();
+        for (_, blob) in blobs {
+            for (id, _) in self.read_blob(&blob)?.chunks {
+                if !live.insert(id) {
+                    continue;
+                }
+                match self.index.get(&id) {
                     Some(l) if l.entry.ty == ObjectType::Chunk => {}
                     Some(l) => {
                         return Err(Error::WrongObjectType {
@@ -212,7 +226,7 @@ impl Repository {
                         });
                     }
                     None => return Err(Error::ObjectNotFound(id)),
-                },
+                }
             }
         }
         Ok(live)

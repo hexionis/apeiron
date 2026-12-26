@@ -70,7 +70,7 @@ impl Sources<'_> {
     /// The content of an object from wherever it is whole.
     fn read(&self, id: &ObjectId, ty: ObjectType) -> Result<Option<Vec<u8>>> {
         let packs = self.repo.dir(PACKS);
-        for location in [self.healthy.get(id), self.repo.index.get(id)]
+        for location in [self.healthy.get(id).copied(), self.repo.index.get(id)]
             .into_iter()
             .flatten()
         {
@@ -173,14 +173,15 @@ impl Repository {
         // garbage collection, so it is not required.
         let mut needed: HashMap<ObjectId, bool> = self
             .index
-            .keys()
-            .filter(|id| !healthy.contains_key(id))
-            .map(|id| (*id, false))
+            .iter()
+            .map(|l| (l.entry.id, false))
+            .filter(|(id, _)| !healthy.contains_key(id))
             .collect();
+        let whole: HashSet<FileHash> = healthy_packs.iter().map(|(name, _)| *name).collect();
         let lost = self
             .index
-            .values()
-            .filter(|l| !healthy_packs.iter().any(|(name, _)| *name == l.pack))
+            .iter()
+            .filter(|l| !whole.contains(&l.pack))
             .map(|l| l.pack)
             .filter(|name| !damaged.contains_key(name))
             .collect::<HashSet<_>>();
@@ -282,7 +283,7 @@ impl Repository {
         // which must not be deleted now.
         let rewritten: HashSet<FileHash> = written.iter().map(|(name, _)| *name).collect();
         kept.retain(|name, _| !rewritten.contains(name));
-        let known: HashSet<FileHash> = self.index.values().map(|l| l.pack).collect();
+        let known: HashSet<FileHash> = self.index.iter().map(|l| l.pack).collect();
         let delete: Vec<PathBuf> = damaged
             .iter()
             .filter(|(name, _)| {

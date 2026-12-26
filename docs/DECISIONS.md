@@ -1396,3 +1396,24 @@ ADR 001–008 were made before Stage 0 began ([VISION.md](VISION.md)). ADR 009�
 | Jackson instead of Gson | Several libraries where Gson is one |
 
 **Consequences.** Programs on older versions of .NET or Java, and on Android, cannot use these SDKs. Java prints a warning unless it is started with `--enable-native-access`. The C# SDK reads types by reflection, so it is not for Native AOT.
+
+## ADR-066: Objects are written by one ordered thread, and many restored files are synced at once
+
+**Status:** Accepted (2026-12-27)
+
+**Context.** Measured on 128 000 real source files, a first backup used one processor at a time and a restore waited for the disk after every file. The storage format, the durability rules ([FORMAT.md](FORMAT.md) §9) and the limit of 256 MiB of memory were to stay as they are.
+
+**Decision.** The caller reads files and names objects; other threads compress and encrypt them; one thread writes them into packs in the order they were given. Chunks go into packs of their own, and blobs, trees and snapshots together into others, a chunk pack always first. A restore writes with up to eight threads and, for 64 files or more into a new folder on Linux, syncs the whole file system once (`syncfs`) instead of each file; elsewhere, when overwriting, and on FUSE file systems, each file is synced as before. The index in memory is a sorted list instead of a hash table.
+
+**Rationale.** One writer keeps the rule that an object is on the disk after everything it refers to, which a pool of writers would have to prove again. Descriptions kept together let garbage collection and checks read few places. The result of a restore is reported only after the sync, so what is reported is as durable as before.
+
+**Alternatives considered.**
+
+| Alternative | Why not chosen |
+| --- | --- |
+| Several threads that each write packs | Faster on paper; an interruption could leave an object without what it refers to |
+| Not syncing restored files | A power cut after "restored" could lose them |
+| Link-time optimization of the release (`lto = "thin"`, one codegen unit) | A program 10 % smaller and about 3 % faster, for a build of 7.5 minutes instead of 1 |
+| `panic = "abort"` | Smaller, but the C ABI, jobs and the server turn a panic into an error |
+
+**Consequences.** Packs written now and before can be mixed, and older versions read them. `syncfs` also writes out what other programs left unsaved on that file system, so a restore beside a heavy writer can take longer.

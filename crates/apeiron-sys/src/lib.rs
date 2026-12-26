@@ -16,6 +16,58 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     imp::rename(from, to)
 }
 
+/// Whether [`sync_file_system`] works for the file system that holds `path`.
+/// It exists on Linux, where a file system of a FUSE program does not hear of
+/// it.
+pub fn can_sync_file_system(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        const FUSE: i64 = 0x6573_5546;
+        let Ok(file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut found = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: `found` has room for the result, and `file` keeps the
+        // descriptor open.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), found.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: the call succeeded, so it filled `found`.
+        let kind = unsafe { found.assume_init() }.f_type;
+        // The type of the field differs between processors.
+        #[allow(clippy::unnecessary_cast)]
+        let kind = kind as i64;
+        kind != FUSE
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Makes everything written to the file system that holds `path` durable at
+/// once, which for many files is far faster than syncing each. Only where
+/// [`can_sync_file_system`] says so; elsewhere it is an error.
+pub fn sync_file_system(path: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path)?;
+        // SAFETY: plain system call on a descriptor that `file` keeps open.
+        if unsafe { libc::syncfs(file.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// Lowers the CPU and disk priority, so that background work gives way to
 /// what the user is doing (DAEMON.md §2). On Linux it applies to the calling
 /// thread and the threads it starts afterwards, so call it before starting

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use apeiron_core::{Error, ObjectId, Result, S3Url, Store, decode_ref, encode_ref};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use object_store::aws::{AmazonS3Builder, Checksum, S3ConditionalPut};
 use object_store::path::Path;
 use object_store::{
@@ -13,6 +14,8 @@ use object_store::{
     UpdateVersion,
 };
 use tokio::runtime::Runtime;
+
+use crate::MAX_REQUESTS;
 
 /// A remote in an S3 bucket. Every call blocks until the service has
 /// answered. Files are replaced only with conditional writes, so two
@@ -105,6 +108,18 @@ impl S3Store {
         Ok(Some((bytes.to_vec(), version)))
     }
 
+    async fn get_range(&self, rel: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        let bytes = self
+            .store
+            .get_range(&self.key(rel), offset..offset + len)
+            .await
+            .map_err(|e| self.error(rel, e))?;
+        if bytes.len() as u64 != len {
+            return Err(self.error(rel, "the file is shorter than expected"));
+        }
+        Ok(bytes.to_vec())
+    }
+
     async fn read_ref_async(&self, name: &str) -> Result<Option<(ObjectId, UpdateVersion)>> {
         apeiron_core::validate_ref_name(name)?;
         let rel = format!("refs/{name}");
@@ -163,14 +178,26 @@ impl Store for S3Store {
     }
 
     fn read_range(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
-        let bytes = self
+        self.rt.block_on(self.get_range(path, offset, len))
+    }
+
+    fn read_ranges(&self, ranges: &[(String, u64, u64)]) -> Result<Vec<Vec<u8>>> {
+        let reads = ranges
+            .iter()
+            .map(|(path, offset, len)| self.get_range(path, *offset, *len));
+        self.rt
+            .block_on(stream::iter(reads).buffered(MAX_REQUESTS).try_collect())
+    }
+
+    fn read_files(&self, paths: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        let reads = paths.iter().map(|path| self.get(path));
+        let files: Vec<_> = self
             .rt
-            .block_on(self.store.get_range(&self.key(path), offset..offset + len))
-            .map_err(|e| self.error(path, e))?;
-        if bytes.len() as u64 != len {
-            return Err(self.error(path, "the file is shorter than expected"));
-        }
-        Ok(bytes.to_vec())
+            .block_on(stream::iter(reads).buffered(MAX_REQUESTS).try_collect())?;
+        Ok(files
+            .into_iter()
+            .map(|file| file.map(|(bytes, _)| bytes))
+            .collect())
     }
 
     fn list(&self, dir: &str) -> Result<Vec<String>> {
@@ -278,6 +305,13 @@ mod tests {
         assert_eq!(s.read("keys/a.key").unwrap().unwrap(), b"one");
         assert_eq!(s.read_range("packs/ab/x.pack", 1, 2).unwrap(), b"ac");
         assert!(s.read_range("packs/ab/x.pack", 3, 2).is_err());
+        let range = |offset, len| ("packs/ab/x.pack".to_owned(), offset, len);
+        let many: Vec<_> = (0..40).map(|i| range(i % 4, 1)).collect();
+        let read = s.read_ranges(&many).unwrap();
+        assert_eq!(read.concat(), b"pack".repeat(10));
+        assert!(s.read_ranges(&[range(0, 1), range(3, 2)]).is_err());
+        let files = ["none".to_owned(), "keys/a.key".to_owned()];
+        assert_eq!(s.read_files(&files).unwrap(), [None, Some(b"one".to_vec())]);
         assert_eq!(s.list("").unwrap(), ["keys", "packs"]);
         assert_eq!(s.list("keys").unwrap(), ["a.key"]);
         s.delete("keys/a.key").unwrap();

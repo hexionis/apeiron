@@ -299,6 +299,48 @@ fn sftp_refs_are_compare_and_swap_with_locks() {
 }
 
 #[test]
+fn ranges_over_sftp_are_exact_up_to_the_end_of_the_file() {
+    let Some(server) = server() else { return };
+    fs::create_dir(server.path("data/remote")).unwrap();
+    // Longer than one read of the server, and no multiple of it.
+    let bytes: Vec<u8> = (1..=4).flat_map(data).collect();
+    let end = bytes.len() as u64;
+    fs::write(server.path("data/remote/big"), &bytes).unwrap();
+    fs::write(server.path("data/remote/empty"), b"").unwrap();
+    let store = server.store("data/remote");
+    let ranges: Vec<(String, u64, u64)> = [
+        (0, end),
+        (end - 1, 1),
+        (end - 300_000, 300_000),
+        (255 * 1024 - 1, 2),
+        (7, 255 * 1024),
+        (end, 0),
+    ]
+    .map(|(offset, len)| ("big".to_owned(), offset, len))
+    .to_vec();
+    let read = store.read_ranges(&ranges).unwrap();
+    for ((path, offset, len), read) in ranges.iter().zip(&read) {
+        let expected = &bytes[*offset as usize..(offset + len) as usize];
+        assert!(read == expected, "{len} bytes at {offset}");
+        assert!(store.read_range(path, *offset, *len).unwrap() == expected);
+    }
+
+    // Past the end is an error, never fewer bytes, and leaves nothing open
+    // that would stop later reads.
+    for _ in 0..200 {
+        for (offset, len) in [(end - 1, 2), (end, 1), (end - 300_000, 300_001)] {
+            assert!(store.read_range("big", offset, len).is_err());
+        }
+    }
+    let past = [ranges[0].clone(), ("big".to_owned(), end, 1)];
+    assert!(store.read_ranges(&past).is_err());
+    assert!(store.read_range("missing", 0, 1).is_err());
+    let files = ["empty", "missing", "big"].map(str::to_owned);
+    let read = store.read_files(&files).unwrap();
+    assert!(read == [Some(vec![]), None, Some(bytes)]);
+}
+
+#[test]
 fn unknown_or_changed_servers_and_wrong_keys_are_refused() {
     let Some(server) = server() else { return };
     let url = server.url("data/remote");

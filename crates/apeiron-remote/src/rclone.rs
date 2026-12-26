@@ -160,6 +160,14 @@ impl Store for RcloneStore {
         self.inner.read_range(path, offset, len)
     }
 
+    fn read_ranges(&self, ranges: &[(String, u64, u64)]) -> Result<Vec<Vec<u8>>> {
+        self.inner.read_ranges(ranges)
+    }
+
+    fn read_files(&self, paths: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        self.inner.read_files(paths)
+    }
+
     fn list(&self, dir: &str) -> Result<Vec<String>> {
         self.inner.list(dir)
     }

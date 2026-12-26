@@ -396,11 +396,13 @@ impl RefStore {
             })
             .at(&path)?;
         // Drop a torn last line left by a crash before appending.
-        fsutil::checkpoint()
-            .and_then(|()| file.set_len(valid_len))
-            .and_then(|()| fsutil::checkpoint())
-            .and_then(|()| file.sync_all())
-            .at(&path)?;
+        if file.metadata().at(&path)?.len() != valid_len {
+            fsutil::checkpoint()
+                .and_then(|()| file.set_len(valid_len))
+                .and_then(|()| fsutil::checkpoint())
+                .and_then(|()| file.sync_all())
+                .at(&path)?;
+        }
         append(&mut file, &path, valid_len, entry.encode().as_bytes())?;
         if !existed {
             fsutil::sync_dir(parent)?;

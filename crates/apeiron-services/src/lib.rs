@@ -19,6 +19,7 @@ mod merge;
 mod name;
 mod os;
 mod prune;
+mod read_ahead;
 mod restore;
 mod restore_test;
 mod search;

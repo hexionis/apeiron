@@ -4,6 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::chunker::ChunkerParams;
@@ -13,11 +15,12 @@ use crate::error::{Error, IoContext, Result};
 use crate::fsutil;
 use crate::hold;
 use crate::id::{IdKey, ObjectId, ObjectType, to_hex};
-use crate::index::{self, Location};
+use crate::index::{self, Index};
 use crate::keyfile::{self, KeyInfo};
 use crate::lock::RepoLock;
 use crate::object::{Blob, EntryKind, Snapshot, Tree};
-use crate::pack::{self, FileHash, PackEntry, PackWriter};
+use crate::pack::{self, FileHash, PackEntry};
+use crate::pipeline::{Dirs, Input, PackPipeline, Written};
 use crate::refs::{self, RefStore, ReflogEntry, RepairReport};
 use crate::retention;
 
@@ -51,7 +54,7 @@ pub struct Repository {
     keys: Keys,
     /// The key file an encrypted repository was opened with.
     key_id: Option<String>,
-    index: HashMap<ObjectId, Location>,
+    index: Index,
     /// The index files `index` was loaded from.
     index_files: Vec<PathBuf>,
     /// Healthy packs that no healthy index covers.
@@ -66,7 +69,7 @@ pub struct Repository {
 
 /// A remote that objects are read from, shared by reopened handles.
 #[derive(Clone)]
-pub(crate) struct RemoteSource(std::sync::Arc<std::sync::Mutex<Box<dyn crate::remote::Store>>>);
+pub(crate) struct RemoteSource(Arc<std::sync::Mutex<Box<dyn crate::remote::Store>>>);
 
 impl std::fmt::Debug for RemoteSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -145,9 +148,10 @@ impl Repository {
     /// Opens the same repository again, with the keys this one was opened
     /// with, and loads its index from disk.
     pub fn reopen(&self) -> Result<Self> {
-        let mut repo = Repository::open_with(
+        let mut repo = Repository::open_sharing(
             &self.root,
             Unlock::Keys(self.keys.clone(), self.key_id.clone()),
+            Some(self),
         )?;
         repo.remote = self.remote.clone();
         Ok(repo)
@@ -159,6 +163,11 @@ impl Repository {
     }
 
     fn open_with(path: &Path, unlock: Unlock<'_>) -> Result<Self> {
+        Repository::open_sharing(path, unlock, None)
+    }
+
+    /// Opens the repository; see [`Repository::load_index`] for `known`.
+    fn open_sharing(path: &Path, unlock: Unlock<'_>, known: Option<&Repository>) -> Result<Self> {
         let config_path = path.join(CONFIG);
         let text = match fs::read_to_string(&config_path) {
             Ok(text) => text,
@@ -196,14 +205,14 @@ impl Repository {
             config,
             keys,
             key_id,
-            index: HashMap::new(),
+            index: Index::default(),
             index_files: Vec::new(),
             unindexed: Vec::new(),
             damaged: Vec::new(),
             refs: RefStore::new(path.join(REFS), path.join(LOGS), path.join(TMP)),
             remote: None,
         };
-        repo.load_index()?;
+        repo.load_index(known)?;
         repo.clean_tmp();
         Ok(repo)
     }
@@ -303,8 +312,7 @@ impl Repository {
 
     /// Forgets the loaded index and loads it again from disk.
     pub fn reload_index(&mut self) -> Result<()> {
-        self.index.clear();
-        self.load_index()
+        self.load_index(None)
     }
 
     /// Reloads the index if another program changed the index files, for
@@ -312,11 +320,17 @@ impl Repository {
     pub fn refresh_index(&mut self) -> Result<bool> {
         let mut current = list_files(&self.dir(INDEX))?;
         current.sort();
-        if current == self.index_files {
+        // Garbage collection can delete a pack no index lists and leave an
+        // index of the same content, and so the same name.
+        if current == self.index_files && self.unindexed.iter().all(|(p, _)| self.has_pack(p)) {
             return Ok(false);
         }
         self.reload_index()?;
         Ok(true)
+    }
+
+    fn has_pack(&self, name: &FileHash) -> bool {
+        pack::pack_path(&self.dir(PACKS), name).exists()
     }
 
     /// Loads all index files, then reads the tables of packs no index covers
@@ -324,31 +338,35 @@ impl Repository {
     /// Damaged index files are skipped and their packs read directly; damaged
     /// packs without an index are skipped (FORMAT.md §8.2). Both are recorded
     /// in [`Repository::damaged_files`].
-    fn load_index(&mut self) -> Result<()> {
+    ///
+    /// The index of `known` is used again if it was loaded from the same
+    /// files: their names are hashes of their content.
+    fn load_index(&mut self, known: Option<&Repository>) -> Result<()> {
         self.unindexed.clear();
         self.damaged.clear();
-        let mut indexed: HashSet<FileHash> = HashSet::new();
-        let index_dir = self.dir(INDEX);
-        let mut index_files = list_files(&index_dir)?;
-        index_files.sort();
-        self.index_files = index_files.clone();
-        for path in index_files {
-            if index::hash_from_file_name(&path, ".idx").is_none() {
-                continue;
-            }
-            let locations = match index::read_index(&path, &self.keys) {
-                Ok(locations) => locations,
-                Err(Error::Corrupt { .. }) => {
-                    self.damaged.push(path);
-                    continue;
+        self.index_files = list_files(&self.dir(INDEX))?;
+        self.index_files.sort();
+        let known = known.filter(|k| {
+            k.index_files == self.index_files && k.unindexed.is_empty() && k.damaged.is_empty()
+        });
+        self.index = match known {
+            Some(known) => known.index.clone(),
+            None => {
+                let mut files = Vec::new();
+                for path in &self.index_files {
+                    if index::hash_from_file_name(path, ".idx").is_none() {
+                        continue;
+                    }
+                    match index::read_index(path, &self.keys) {
+                        Ok(file) => files.push(file),
+                        Err(Error::Corrupt { .. }) => self.damaged.push(path.clone()),
+                        Err(e) => return Err(e),
+                    }
                 }
-                Err(e) => return Err(e),
-            };
-            for location in locations {
-                indexed.insert(location.pack);
-                self.index.entry(location.entry.id).or_insert(location);
+                Index::new(files)
             }
-        }
+        };
+        let indexed: HashSet<FileHash> = self.index.packs().iter().copied().collect();
 
         let packs_dir = self.dir(PACKS);
         for shard in list_dirs(&packs_dir)? {
@@ -369,12 +387,7 @@ impl Repository {
                     }
                     Err(e) => return Err(e),
                 };
-                for entry in &entries {
-                    self.index.entry(entry.id).or_insert(Location {
-                        pack: name,
-                        entry: *entry,
-                    });
-                }
+                self.index.add_pack(name, &entries);
                 self.unindexed.push((name, entries));
             }
         }
@@ -399,7 +412,7 @@ impl Repository {
 
     /// Whether the object is stored and indexed.
     pub fn contains(&self, id: &ObjectId) -> bool {
-        self.index.contains_key(id)
+        self.index.contains(id)
     }
 
     /// Reads an object and verifies its hash.
@@ -476,12 +489,56 @@ impl Repository {
     /// Returns the number of bytes written.
     pub fn read_file<W: Write>(&self, id: &ObjectId, mut out: W) -> Result<u64> {
         let blob = self.read_blob(id)?;
-        for (chunk_id, len) in &blob.chunks {
-            let chunk = self.read_chunk(chunk_id, *len)?;
-            out.write_all(&chunk).map_err(Error::Output)?;
-        }
+        self.read_chunks(&blob.chunks, |chunk| {
+            out.write_all(&chunk).map_err(Error::Output)
+        })?;
         out.flush().map_err(Error::Output)?;
         Ok(blob.size)
+    }
+
+    /// Reads chunks of a blob and gives each to `f`, in order. Several are
+    /// read, decompressed and checked at once.
+    pub fn read_chunks<E: From<Error>>(
+        &self,
+        chunks: &[(ObjectId, u32)],
+        mut f: impl FnMut(Vec<u8>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        // Each chunk may take several MiB, so few are held at once.
+        const MAX_READERS: usize = 6;
+        let readers = parallelism().min(MAX_READERS).min(chunks.len());
+        // A remote is read through one connection, and one chunk needs no help.
+        if readers < 2 || self.remote.is_some() {
+            for (id, len) in chunks {
+                f(self.read_chunk(id, *len)?)?;
+            }
+            return Ok(());
+        }
+        std::thread::scope(|scope| {
+            // Reader `r` gives the chunks r, r + readers, ...: in turns they
+            // come in order, and each waits until its last one was taken.
+            let turns: Vec<_> = (0..readers)
+                .map(|r| {
+                    let (send, receive) = std::sync::mpsc::sync_channel(0);
+                    scope.spawn(move || {
+                        for (id, len) in chunks.iter().skip(r).step_by(readers) {
+                            let chunk = self.read_chunk(id, *len);
+                            let failed = chunk.is_err();
+                            if send.send(chunk).is_err() || failed {
+                                return;
+                            }
+                        }
+                    });
+                    receive
+                })
+                .collect();
+            for (at, _) in chunks.iter().enumerate() {
+                let chunk = turns[at % readers]
+                    .recv()
+                    .map_err(|_| Error::Output(io::Error::other("a reader stopped")))?;
+                f(chunk?)?;
+            }
+            Ok(())
+        })
     }
 
     /// Reads one chunk of a blob and checks its length.
@@ -500,7 +557,8 @@ impl Repository {
     /// chunk's id and length, without storing anything.
     pub fn chunk_ids<R: Read>(&self, reader: R) -> Result<Vec<(ObjectId, u32)>> {
         let mut ids = Vec::new();
-        for chunk in self.config.chunker.chunks(reader) {
+        let mut buffer = Vec::new();
+        for chunk in self.config.chunker.chunks(reader, &mut buffer) {
             let chunk = chunk?;
             // Chunks are at most `max_size` (16 MiB), so the length fits in a u32.
             ids.push((
@@ -516,8 +574,9 @@ impl Repository {
         let mut ids: Vec<_> = self
             .index
             .iter()
-            .filter(|(id, l)| l.entry.ty == ObjectType::Snapshot && id.to_hex().starts_with(prefix))
-            .map(|(id, _)| *id)
+            .filter(|l| l.entry.ty == ObjectType::Snapshot)
+            .map(|l| l.entry.id)
+            .filter(|id| id.to_hex().starts_with(prefix))
             .collect();
         ids.sort();
         ids
@@ -548,37 +607,141 @@ impl Repository {
                 )?;
             }
         }
+        let mut packs = Vec::new();
         for shard in list_dirs(&self.dir(PACKS))? {
             for path in list_files(&shard)? {
                 if let Some(name) = index::hash_from_file_name(&path, ".pack") {
-                    let checked = pack::verify_file_hash(&path, &name)
-                        .and_then(|()| pack::read_table(&path, &self.keys));
-                    check(&mut report.damaged_files, path, checked)?;
+                    packs.push((name, path));
                 }
             }
         }
-        let mut ids: Vec<_> = self.index.iter().map(|(id, l)| (*id, l.entry.ty)).collect();
-        ids.sort_by_key(|(id, _)| *id);
-        for (id, ty) in ids {
-            let checked = match ty {
-                ObjectType::Chunk => self.read_object(&id).map(drop),
-                ObjectType::Blob => self.read_blob(&id).map(drop),
-                ObjectType::Tree => self.read_tree(&id).map(drop),
-                ObjectType::Snapshot => self.read_snapshot(&id).map(drop),
-            };
-            check(&mut report.damaged_objects, id, checked)?;
-            report.objects_checked += 1;
+        packs.sort();
+
+        // Each pack is read once, from its start to its end, which spares a
+        // hard disk one seek for every object.
+        let next = AtomicUsize::new(0);
+        let results: Vec<Result<Vec<PackCheck>>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..parallelism().min(MAX_VERIFIERS).min(packs.len()))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut done = Vec::new();
+                        while let Some((name, path)) =
+                            packs.get(next.fetch_add(1, Ordering::Relaxed))
+                        {
+                            done.push(self.verify_pack(name, path)?);
+                        }
+                        Ok(done)
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                .collect()
+        });
+        let mut whole = HashSet::new();
+        let mut checked = 0;
+        let mut damaged_packs = Vec::new();
+        for pack in results.into_iter().collect::<Result<Vec<_>>>()?.concat() {
+            if pack.table_read {
+                whole.insert(pack.name);
+            }
+            if pack.damaged {
+                damaged_packs.push(pack::pack_path(&self.dir(PACKS), &pack.name));
+            }
+            checked += pack.checked;
+            report.damaged_objects.extend(pack.damaged_objects);
         }
+        damaged_packs.sort();
+        report.damaged_files.extend(damaged_packs);
+
+        // Objects of packs that are gone or whose table cannot be read.
+        let mut rest: Vec<_> = self
+            .index
+            .iter()
+            .filter(|l| !whole.contains(&l.pack))
+            .map(|l| (l.entry.id, l.entry.ty))
+            .collect();
+        if checked + rest.len() as u64 != self.index.len() as u64 {
+            // An index places an object where the pack does not.
+            report.damaged_objects.clear();
+            rest = self
+                .index
+                .iter()
+                .map(|l| (l.entry.id, l.entry.ty))
+                .collect();
+        }
+        for (id, ty) in rest {
+            check(
+                &mut report.damaged_objects,
+                id,
+                self.read_object(&id)
+                    .and_then(|(_, data)| self.check_structure(&id, ty, &data)),
+            )?;
+        }
+        report.damaged_objects.sort();
+        report.objects_checked = self.index.len() as u64;
         Ok(report)
+    }
+
+    /// Reads the pack at `path` once and checks its hash and every object
+    /// the index places there.
+    fn verify_pack(&self, name: &FileHash, path: &Path) -> Result<PackCheck> {
+        let mut found = PackCheck {
+            name: *name,
+            table_read: false,
+            damaged: false,
+            checked: 0,
+            damaged_objects: Vec::new(),
+        };
+        let hash = pack::read_all(path, &self.keys, |entry, stored| {
+            let here = self
+                .index
+                .get(&entry.id)
+                .is_some_and(|l| l.pack == *name && l.entry == *entry);
+            if !here {
+                return Ok(());
+            }
+            found.checked += 1;
+            let whole = pack::decode_stored(path, entry, &self.keys, stored)
+                .and_then(|data| self.check_structure(&entry.id, entry.ty, &data));
+            check(&mut found.damaged_objects, entry.id, whole)
+        });
+        match hash {
+            Ok(hash) => {
+                found.table_read = true;
+                found.damaged = hash != *name;
+            }
+            Err(Error::Corrupt { .. } | Error::UnsupportedVersion { .. }) => found.damaged = true,
+            Err(e) => return Err(e),
+        }
+        Ok(found)
+    }
+
+    /// Whether the content of a stored object has the form of its type.
+    fn check_structure(&self, id: &ObjectId, ty: ObjectType, data: &[u8]) -> Result<()> {
+        match ty {
+            ObjectType::Chunk => Ok(()),
+            ObjectType::Blob => self.decode_stored(id, Blob::decode, data).map(drop),
+            ObjectType::Tree => self.decode_stored(id, Tree::decode, data).map(drop),
+            ObjectType::Snapshot => self.decode_stored(id, Snapshot::decode, data).map(drop),
+        }
     }
 
     /// Starts a batch of writes. Objects become readable after [`ObjectWriter::finish`].
     pub fn writer(&mut self) -> ObjectWriter<'_> {
         ObjectWriter {
-            repo: self,
-            pack: None,
+            packs: PackPipeline::new(
+                Dirs {
+                    tmp: self.dir(TMP),
+                    packs: self.dir(PACKS),
+                    index: self.dir(INDEX),
+                },
+                self.keys.clone(),
+            ),
             pending: HashMap::new(),
-            packs: Vec::new(),
+            buffer: Vec::new(),
+            repo: self,
             new_bytes: 0,
         }
     }
@@ -855,6 +1018,27 @@ impl VerifyReport {
     }
 }
 
+/// Packs checked at once: each worker holds one object, and more would make
+/// a hard disk jump between packs.
+const MAX_VERIFIERS: usize = 4;
+
+/// What [`Repository::verify`] found in one pack.
+#[derive(Clone)]
+struct PackCheck {
+    name: FileHash,
+    /// Its table was read, so every object in it was looked at.
+    table_read: bool,
+    damaged: bool,
+    checked: u64,
+    damaged_objects: Vec<ObjectId>,
+}
+
+/// Asked once: on Linux the system answers from several files.
+fn parallelism() -> usize {
+    static FOUND: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
+}
+
 /// Records `item` as damaged if `result` is a corruption error.
 fn check<T, U>(damaged: &mut Vec<T>, item: T, result: Result<U>) -> Result<()> {
     match result {
@@ -870,33 +1054,38 @@ fn check<T, U>(damaged: &mut Vec<T>, item: T, result: Result<U>) -> Result<()> {
 /// Writes objects into packs; see [`Repository::writer`].
 pub struct ObjectWriter<'a> {
     repo: &'a mut Repository,
-    pack: Option<PackWriter>,
+    packs: PackPipeline,
     pending: HashMap<ObjectId, ObjectType>,
-    packs: Vec<(FileHash, Vec<PackEntry>)>,
+    /// Working memory of the chunker, kept from file to file.
+    buffer: Vec<u8>,
     new_bytes: u64,
 }
 
 impl ObjectWriter<'_> {
-    /// Stores an object unless it already exists and returns its id.
+    /// Stores an object unless it already exists and returns its id. It is
+    /// written in the background, so an error may surface in a later call or
+    /// in [`ObjectWriter::finish`].
     pub fn put(&mut self, ty: ObjectType, data: &[u8]) -> Result<ObjectId> {
-        let id = self.repo.keys.id.object_id(ty, data);
+        self.put_with(ty, data, |d| d.to_vec())
+    }
+
+    /// [`ObjectWriter::put`]; `own` is called only for a new object.
+    fn put_with<D: AsRef<[u8]>>(
+        &mut self,
+        ty: ObjectType,
+        data: D,
+        own: impl FnOnce(D) -> Vec<u8>,
+    ) -> Result<ObjectId> {
+        let id = self.repo.keys.id.object_id(ty, data.as_ref());
         if self.repo.contains(&id) || self.pending.contains_key(&id) {
             return Ok(id);
         }
-        let pack = match &mut self.pack {
-            Some(pack) => pack,
-            None => self
-                .pack
-                .insert(PackWriter::new(&self.repo.dir(TMP), &self.repo.keys)?),
-        };
-        pack.add(id, ty, data)?;
+        let raw = own(data);
         self.pending.insert(id, ty);
         if ty == ObjectType::Chunk {
-            self.new_bytes += data.len() as u64;
+            self.new_bytes += raw.len() as u64;
         }
-        if pack.len() >= pack::TARGET_SIZE {
-            self.finish_pack()?;
-        }
+        self.packs.add(Input::New { id, ty, raw })?;
         Ok(id)
     }
 
@@ -906,38 +1095,33 @@ impl ObjectWriter<'_> {
         &mut self,
         entry: &PackEntry,
         stored: &[u8],
-        from: &Path,
+        from: &Arc<PathBuf>,
     ) -> Result<()> {
         if self.repo.contains(&entry.id) || self.pending.contains_key(&entry.id) {
             return Ok(());
         }
-        pack::decode_stored(from, entry, &self.repo.keys, stored)?;
-        let pack = match &mut self.pack {
-            Some(pack) => pack,
-            None => self
-                .pack
-                .insert(PackWriter::new(&self.repo.dir(TMP), &self.repo.keys)?),
-        };
-        pack.add_stored(entry, stored)?;
         self.pending.insert(entry.id, entry.ty);
         if entry.ty == ObjectType::Chunk {
             self.new_bytes += u64::from(entry.raw_len);
         }
-        if pack.len() >= pack::TARGET_SIZE {
-            self.finish_pack()?;
-        }
-        Ok(())
+        self.packs.add(Input::Stored {
+            entry: *entry,
+            stored: stored.to_vec(),
+            from: from.clone(),
+        })
     }
 
     /// Splits `reader` into chunks, stores them and returns each chunk's id and length.
     pub fn put_chunks<R: Read>(&mut self, reader: R) -> Result<Vec<(ObjectId, u32)>> {
         let mut chunks = Vec::new();
-        for chunk in self.repo.config.chunker.chunks(reader) {
+        let mut buffer = std::mem::take(&mut self.buffer);
+        for chunk in self.repo.config.chunker.chunks(reader, &mut buffer) {
             let chunk = chunk?;
             // Chunks are at most `max_size` (16 MiB), so the length fits in a u32.
             let len = chunk.len() as u32;
-            chunks.push((self.put(ObjectType::Chunk, &chunk)?, len));
+            chunks.push((self.put_with(ObjectType::Chunk, chunk, |c| c)?, len));
         }
+        self.buffer = buffer;
         Ok(chunks)
     }
 
@@ -1012,32 +1196,38 @@ impl ObjectWriter<'_> {
         Ok(())
     }
 
-    fn finish_pack(&mut self) -> Result<()> {
-        if let Some(pack) = self.pack.take() {
-            self.packs.push(pack.finish(&self.repo.dir(PACKS))?);
-        }
-        Ok(())
-    }
-
     /// Makes all written objects durable and readable.
-    pub fn finish(mut self) -> Result<()> {
-        self.finish_pack()?;
-        if self.packs.is_empty() {
+    pub fn finish(self) -> Result<()> {
+        let Written {
+            packs,
+            listed,
+            mut indexes,
+        } = self.packs.finish()?;
+        if packs.is_empty() {
             return Ok(());
         }
-        index::write_index(
-            &self.repo.dir(TMP),
-            &self.repo.dir(INDEX),
-            &self.packs,
-            &self.repo.keys,
-        )?;
-        for (name, entries) in self.packs.drain(..) {
-            for entry in entries {
-                self.repo
-                    .index
-                    .entry(entry.id)
-                    .or_insert(Location { pack: name, entry });
-            }
+        // Packs an interrupted run left are listed too, so that opening the
+        // repository need not read them again each time.
+        let mut unlisted = packs[listed..].to_vec();
+        // One deleted since it was loaded must not be listed: objects would
+        // seem to be stored that are not.
+        let left = std::mem::take(&mut self.repo.unindexed);
+        unlisted.extend(left.into_iter().filter(|(p, _)| self.repo.has_pack(p)));
+        if !unlisted.is_empty() {
+            indexes.push(index::write_index(
+                &self.repo.dir(TMP),
+                &self.repo.dir(INDEX),
+                &unlisted,
+                &self.repo.keys,
+            )?);
+        }
+        // Known already, so the next look at the index files does not load
+        // them all again.
+        self.repo.index_files.extend(indexes);
+        self.repo.index_files.sort();
+        self.repo.index_files.dedup();
+        for (name, entries) in &packs {
+            self.repo.index.add_pack(*name, entries);
         }
         Ok(())
     }
@@ -1290,13 +1480,94 @@ mod tests {
             rebuilt.extend_from_slice(&chunk);
         }
         assert_eq!(rebuilt, data);
-        assert_eq!(list_files(&repo.dir(INDEX)).unwrap().len(), 1);
+        let indexes = list_files(&repo.dir(INDEX)).unwrap().len();
 
         // Writing the same data again in a new batch adds no pack.
         let mut writer = repo.writer();
         writer.put_chunks(data.as_slice()).unwrap();
         writer.finish().unwrap();
-        assert_eq!(list_files(&repo.dir(INDEX)).unwrap().len(), 1);
+        assert_eq!(list_files(&repo.dir(INDEX)).unwrap().len(), indexes);
+    }
+
+    #[test]
+    fn descriptions_lie_together_after_the_chunks_they_need() {
+        let (_dir, mut repo) = new_repo();
+        let mut writer = repo.writer();
+        let mut entries = Vec::new();
+        for i in 0..3000u64 {
+            let (size, blob) = writer.put_file(noise(300, i).as_slice()).unwrap();
+            entries.push(entry(&format!("{i:05}"), EntryKind::File { size, blob }));
+        }
+        let tree = writer.put_tree(&Tree { entries }).unwrap();
+        let id = writer.put_snapshot(&snapshot(tree, vec![], "x")).unwrap();
+        writer.finish().unwrap();
+        let mixed = list_dirs(&repo.dir(PACKS))
+            .unwrap()
+            .iter()
+            .flat_map(|dir| list_files(dir).unwrap())
+            .map(|path| pack::read_table(&path, &repo.keys).unwrap())
+            .filter(|t| t.iter().any(|e| e.ty == ObjectType::Chunk))
+            .filter(|t| t.iter().any(|e| e.ty != ObjectType::Chunk))
+            .count();
+        assert_eq!(mixed, 0);
+        assert!(repo.read_snapshot(&id).is_ok());
+        assert!(repo.verify().unwrap().is_ok());
+        // What the writer left behind is what opening finds.
+        assert!(!repo.refresh_index().unwrap());
+    }
+
+    #[test]
+    fn packs_of_an_interrupted_run_are_listed_by_the_next() {
+        let (_dir, mut repo) = new_repo();
+        let mut writer = repo.writer();
+        writer.put_chunks(noise(600 * 1024, 5).as_slice()).unwrap();
+        writer.finish().unwrap();
+        for path in list_files(&repo.dir(INDEX)).unwrap() {
+            fs::remove_file(path).unwrap();
+        }
+        let mut repo = Repository::open(repo.path()).unwrap();
+        assert!(!repo.unindexed.is_empty());
+        let mut writer = repo.writer();
+        writer.put(ObjectType::Chunk, b"next").unwrap();
+        writer.finish().unwrap();
+        let repo = Repository::open(repo.path()).unwrap();
+        assert!(repo.unindexed.is_empty());
+        assert!(repo.verify().unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_pack_deleted_meanwhile_is_forgotten_and_never_listed() {
+        let (_dir, mut repo) = new_repo();
+        let mut writer = repo.writer();
+        writer.put(ObjectType::Chunk, b"kept").unwrap();
+        writer.finish().unwrap();
+        let index = list_files(&repo.dir(INDEX)).unwrap();
+        let mut writer = repo.writer();
+        let lost = writer.put(ObjectType::Chunk, b"lost").unwrap();
+        writer.finish().unwrap();
+        let pack = pack::pack_path(&repo.dir(PACKS), &repo.index.get(&lost).unwrap().pack);
+        for path in list_files(&repo.dir(INDEX)).unwrap() {
+            if !index.contains(&path) {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        for refreshes in [true, false] {
+            let mut open = Repository::open(repo.path()).unwrap();
+            assert_eq!(open.unindexed.len(), 1);
+            let bytes = fs::read(&pack).unwrap();
+            // As garbage collection in another program does.
+            fs::remove_file(&pack).unwrap();
+            if refreshes {
+                assert!(open.refresh_index().unwrap());
+                assert!(!open.contains(&lost));
+            }
+            let mut writer = open.writer();
+            let new = [b'n', u8::from(refreshes)];
+            writer.put(ObjectType::Chunk, &new).unwrap();
+            writer.finish().unwrap();
+            assert!(!Repository::open(repo.path()).unwrap().contains(&lost));
+            fs::write(&pack, bytes).unwrap();
+        }
     }
 
     #[test]

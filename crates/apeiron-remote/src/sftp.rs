@@ -2,27 +2,33 @@
 
 use std::collections::HashSet;
 use std::fmt::Display;
-use std::io::{self, SeekFrom};
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use apeiron_core::{Error, ObjectId, Result, SftpUrl, Store, decode_ref, encode_ref};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use russh::client::{self, Handle};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{self, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{RawSftpSession, SftpSession};
-use russh_sftp::protocol::{OpenFlags, Packet, StatusCode};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, StatusCode};
+use tokio::io::AsyncWriteExt;
 use tokio::runtime::Runtime;
+use tokio::sync::Semaphore;
+
+use crate::MAX_REQUESTS;
 
 /// Ref locks older than this are stale (FORMAT.md §9.3).
 const LOCK_STALE_AGE: Duration = Duration::from_secs(600);
 /// Replaces a file atomically; plain SFTP rename never replaces one.
 const POSIX_RENAME: &str = "posix-rename@openssh.com";
+/// The most an OpenSSH server answers one read with.
+const READ_LEN: u64 = 255 * 1024;
 
 /// Which files `ssh` would use to check the server and to log in.
 #[derive(Clone, Debug)]
@@ -95,9 +101,29 @@ impl client::Handler for Client {
 
 struct Connection {
     sftp: SftpSession,
-    /// A second SFTP channel for the extension `SftpSession` does not offer.
-    raw: RawSftpSession,
+    /// A second SFTP channel for what `SftpSession` does not offer: the
+    /// rename that replaces, and reads of an exact length.
+    raw: Arc<RawSftpSession>,
     _ssh: Handle<Client>,
+}
+
+/// A file open for reading on the raw channel. It is closed when dropped, so
+/// also after an error and when a read is given up.
+struct OpenFile {
+    raw: Arc<RawSftpSession>,
+    handle: String,
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        // Nobody waits for the answer: nothing was written.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let (raw, handle) = (self.raw.clone(), std::mem::take(&mut self.handle));
+            rt.spawn(async move {
+                let _ = raw.close(handle).await;
+            });
+        }
+    }
 }
 
 /// A remote in a folder on an SSH server. Every call blocks until the
@@ -112,6 +138,9 @@ pub struct SftpStore {
     origin: String,
     /// Folders known to exist.
     dirs: Mutex<HashSet<String>>,
+    /// Limits the reads on the way over all files: each has a time limit
+    /// that runs from when it is sent, however much waits before it.
+    reads: Semaphore,
 }
 
 impl std::fmt::Debug for SftpStore {
@@ -154,6 +183,7 @@ impl SftpStore {
             root: url.path.trim_end_matches('/').to_owned(),
             origin,
             dirs: Mutex::new(HashSet::new()),
+            reads: Semaphore::new(MAX_REQUESTS),
         })
     }
 
@@ -193,6 +223,98 @@ impl SftpStore {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if is_not_found(&e) => Ok(None),
             Err(e) => Err(self.sftp_error(rel, e)),
+        }
+    }
+
+    async fn open_file(&self, rel: &str) -> Result<Option<OpenFile>> {
+        let raw = &self.conn()?.raw;
+        let opened = raw
+            .open(self.path(rel), OpenFlags::READ, FileAttributes::empty())
+            .await;
+        match opened {
+            Ok(opened) => Ok(Some(OpenFile {
+                raw: raw.clone(),
+                handle: opened.handle,
+            })),
+            Err(e) if is_not_found(&e) => Ok(None),
+            Err(e) => Err(self.sftp_error(rel, e)),
+        }
+    }
+
+    /// Reads exactly `len` bytes and asks for none after them.
+    async fn read_exact(
+        &self,
+        rel: &str,
+        file: &OpenFile,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>> {
+        let pieces = (0..len.div_ceil(READ_LEN)).map(|i| {
+            let at = i * READ_LEN;
+            self.read_piece(rel, file, offset + at, READ_LEN.min(len - at))
+        });
+        let mut pieces = stream::iter(pieces).buffered(MAX_REQUESTS);
+        let mut bytes = Vec::new();
+        while let Some(piece) = pieces.try_next().await? {
+            bytes.extend_from_slice(&piece);
+        }
+        Ok(bytes)
+    }
+
+    /// Reads at most [`READ_LEN`] bytes. A server may answer with fewer than
+    /// asked; the rest is asked for again.
+    async fn read_piece(
+        &self,
+        rel: &str,
+        file: &OpenFile,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>> {
+        let mut piece = Vec::new();
+        while (piece.len() as u64) < len {
+            let left = len - piece.len() as u64;
+            let _turn = self.reads.acquire().await.map_err(|e| self.error(rel, e))?;
+            let read = file
+                .raw
+                .read(&*file.handle, offset + piece.len() as u64, left as u32)
+                .await;
+            match read {
+                Ok(read) if read.data.len() as u64 > left => {
+                    return Err(self.error(rel, "the server sent more bytes than asked"));
+                }
+                Ok(read) if !read.data.is_empty() => piece.extend_from_slice(&read.data),
+                Err(e) if !is_eof(&e) => return Err(self.sftp_error(rel, e)),
+                Ok(_) | Err(_) => {
+                    return Err(self.error(rel, "the file is shorter than expected"));
+                }
+            }
+        }
+        Ok(piece)
+    }
+
+    async fn read_range_async(&self, rel: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        let file = self.open_file(rel).await?.ok_or_else(|| Error::Io {
+            path: self.location(rel),
+            source: io::ErrorKind::NotFound.into(),
+        })?;
+        self.read_exact(rel, &file, offset, len).await
+    }
+
+    /// Like `read_file`, but takes turns with the other reads, so that many
+    /// files can be read at once.
+    async fn read_whole(&self, rel: &str) -> Result<Option<Vec<u8>>> {
+        let Some(file) = self.open_file(rel).await? else {
+            return Ok(None);
+        };
+        let attrs = file
+            .raw
+            .fstat(&*file.handle)
+            .await
+            .map_err(|e| self.sftp_error(rel, e))?
+            .attrs;
+        match attrs.size {
+            Some(size) => self.read_exact(rel, &file, 0, size).await.map(Some),
+            None => self.read_file(rel).await,
         }
     }
 
@@ -245,8 +367,9 @@ impl SftpStore {
             .map_err(|e| self.sftp_error(rel, e))?;
         let io = |e: io::Error| self.error(rel, e);
         file.write_all(bytes).await.map_err(io)?;
+        // `flush` waits for every write and then sends `fsync@openssh.com`
+        // if the server offers it, so `sync_all` would only sync again.
         file.flush().await.map_err(io)?;
-        file.sync_all().await.map_err(|e| self.sftp_error(rel, e))?;
         file.close().await.map_err(io)
     }
 
@@ -381,18 +504,21 @@ impl Store for SftpStore {
     }
 
     fn read_range(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
-        self.rt.block_on(async {
-            let sftp = &self.conn()?.sftp;
-            let mut file = sftp
-                .open(self.path(path))
-                .await
-                .map_err(|e| self.sftp_error(path, e))?;
-            let io = |e: io::Error| self.error(path, e);
-            file.seek(SeekFrom::Start(offset)).await.map_err(io)?;
-            let mut bytes = vec![0u8; len as usize];
-            file.read_exact(&mut bytes).await.map_err(io)?;
-            Ok(bytes)
-        })
+        self.rt.block_on(self.read_range_async(path, offset, len))
+    }
+
+    fn read_ranges(&self, ranges: &[(String, u64, u64)]) -> Result<Vec<Vec<u8>>> {
+        let reads = ranges
+            .iter()
+            .map(|(path, offset, len)| self.read_range_async(path, *offset, *len));
+        self.rt
+            .block_on(stream::iter(reads).buffered(MAX_REQUESTS).try_collect())
+    }
+
+    fn read_files(&self, paths: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        let reads = paths.iter().map(|path| self.read_whole(path));
+        self.rt
+            .block_on(stream::iter(reads).buffered(MAX_REQUESTS).try_collect())
     }
 
     fn list(&self, dir: &str) -> Result<Vec<String>> {
@@ -472,6 +598,10 @@ fn is_not_found(e: &SftpError) -> bool {
     matches!(e, SftpError::Status(s) if s.status_code == StatusCode::NoSuchFile)
 }
 
+fn is_eof(e: &SftpError) -> bool {
+    matches!(e, SftpError::Status(s) if s.status_code == StatusCode::Eof)
+}
+
 /// A name for a temporary file that no other writer uses.
 fn unique_name() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -497,6 +627,8 @@ async fn connect(
     let config = Arc::new(client::Config {
         inactivity_timeout: Some(Duration::from_secs(600)),
         keepalive_interval: Some(Duration::from_secs(30)),
+        // Most requests are small and wait for their answer.
+        nodelay: true,
         ..client::Config::default()
     });
     let mut ssh = match client::connect(config, (url.host.as_str(), url.port), client).await {
@@ -513,12 +645,13 @@ async fn connect(
 
     let sftp_config = russh_sftp::client::Config {
         request_timeout_secs: 60,
+        max_concurrent_writes: 64,
         ..russh_sftp::client::Config::default()
     };
-    let sftp = SftpSession::new_with_config(subsystem(&ssh).await?, sftp_config)
+    let sftp = SftpSession::new_with_config(subsystem(&ssh).await?, sftp_config.clone())
         .await
         .map_err(|e| format!("cannot start SFTP: {e}"))?;
-    let raw = RawSftpSession::new(subsystem(&ssh).await?);
+    let raw = RawSftpSession::new_with_config(subsystem(&ssh).await?, sftp_config);
     let version = raw
         .init()
         .await
@@ -531,7 +664,7 @@ async fn connect(
     }
     Ok(Connection {
         sftp,
-        raw,
+        raw: Arc::new(raw),
         _ssh: ssh,
     })
 }

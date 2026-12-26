@@ -492,3 +492,88 @@ fn a_file_that_did_not_change_is_not_read_again() {
     assert_eq!(s.backup().unchanged, 0);
     assert_eq!(s.backup().unchanged, 0);
 }
+
+/// Enough files for the parallel ways of backup and restore, of sizes around
+/// what is read ahead and what is written one at a time.
+#[test]
+fn many_files_come_back_with_content_times_and_warnings_in_order() {
+    let mut s = Setup::new();
+    let sizes = [0, 1, 1000, 256 * 1024, 256 * 1024 + 1, 5 * 1024 * 1024];
+    let mut expected = Vec::new();
+    for i in 0..300usize {
+        let dir = s.src.join(format!("d{}/e{}", i % 7, i % 3));
+        fs::create_dir_all(&dir).unwrap();
+        let size = if i % 50 == 49 { sizes[i / 50] } else { i * 7 };
+        let data: Vec<u8> = (0..size).map(|n| (n * (i + 1) / 251) as u8).collect();
+        let path = dir.join(format!("{i}.bin"));
+        fs::write(&path, &data).unwrap();
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + i as u64);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        expected.push((path.strip_prefix(&s.src).unwrap().to_owned(), data, time));
+    }
+    let options = BackupOptions::new(&s.src, "main");
+    let first = backup(&mut s.repo, &options, &Control::new()).unwrap();
+    assert_eq!(first.files, 300);
+    let again = backup(&mut s.repo, &options, &Control::new()).unwrap();
+    assert_eq!((again.unchanged, again.new_bytes), (300, 0));
+
+    let target = s.root.join("many");
+    for overwrite in [false, true] {
+        let ctl = Control::new();
+        let out = restore(&s.repo, &first.snapshot, b"", &target, overwrite, &ctl).unwrap();
+        assert_eq!((out.files, out.bytes), (300, first.bytes));
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        for (path, data, time) in &expected {
+            let path = target.join(path);
+            assert!(fs::read(&path).unwrap() == *data, "{}", path.display());
+            assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), *time);
+        }
+    }
+
+    // Folders in the way of files are named in the order of the walk.
+    for (path, ..) in &expected {
+        fs::remove_file(target.join(path)).unwrap();
+        fs::create_dir(target.join(path)).unwrap();
+    }
+    let out = restore(
+        &s.repo,
+        &first.snapshot,
+        b"",
+        &target,
+        true,
+        &Control::new(),
+    )
+    .unwrap();
+    assert_eq!(out.warnings.len(), 300);
+    assert!(
+        out.warnings
+            .is_sorted_by_key(|w| w.path.as_bytes().to_vec())
+    );
+}
+
+/// Files whose names look like the temporary ones of a restore.
+#[test]
+fn overwriting_keeps_files_with_names_of_temporary_ones_apart() {
+    let mut s = Setup::new();
+    for i in 0..200 {
+        for (name, data) in [(format!("{i}"), "a"), (format!("{i}.apeiron-restore"), "b")] {
+            fs::write(s.src.join(name), format!("{data}{i}")).unwrap();
+        }
+    }
+    let done = s.backup();
+    let target = s.root.join("apart");
+    for _ in 0..3 {
+        restore(&s.repo, &done.snapshot, b"", &target, true, &Control::new()).unwrap();
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 400);
+        for i in 0..200 {
+            let read = |name: String| fs::read_to_string(target.join(name)).unwrap();
+            assert_eq!(read(format!("{i}")), format!("a{i}"));
+            assert_eq!(read(format!("{i}.apeiron-restore")), format!("b{i}"));
+        }
+    }
+}

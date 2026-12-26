@@ -13,6 +13,7 @@ name = "apeiron_services"
 
 [dependencies]
 apeiron-core = { package = "apeiron-core-rs", path = "../apeiron-core" }
+apeiron-sys = { package = "apeiron-sys-rs", path = "../apeiron-sys" }
 flate2 = "1.1.10"
 ignore = "0.4.34"
 rars = { version = "=0.12.4", default-features = false }

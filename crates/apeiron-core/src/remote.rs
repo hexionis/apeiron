@@ -275,6 +275,22 @@ pub trait Store: Send {
     /// Reads `len` bytes of a file starting at `offset`.
     fn read_range(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>>;
 
+    /// Reads several byte ranges, each a path, an offset and a length, and
+    /// returns them in the order asked. A store that waits for a network
+    /// overrides this to have several requests on the way at once.
+    fn read_ranges(&self, ranges: &[(String, u64, u64)]) -> Result<Vec<Vec<u8>>> {
+        ranges
+            .iter()
+            .map(|(path, offset, len)| self.read_range(path, *offset, *len))
+            .collect()
+    }
+
+    /// Reads several whole files as [`Store::read`] does, in the order
+    /// asked; overridden for the same reason as [`Store::read_ranges`].
+    fn read_files(&self, paths: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        paths.iter().map(|path| self.read(path)).collect()
+    }
+
     /// The names of the entries directly in a folder; empty if it does not
     /// exist.
     fn list(&self, dir: &str) -> Result<Vec<String>>;
@@ -355,6 +371,18 @@ impl Store for Limited {
     fn read_range(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
         let data = self.inner.read_range(path, offset, len)?;
         self.pace(data.len() as u64);
+        Ok(data)
+    }
+
+    fn read_ranges(&self, ranges: &[(String, u64, u64)]) -> Result<Vec<Vec<u8>>> {
+        let data = self.inner.read_ranges(ranges)?;
+        self.pace(data.iter().map(|d| d.len() as u64).sum());
+        Ok(data)
+    }
+
+    fn read_files(&self, paths: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        let data = self.inner.read_files(paths)?;
+        self.pace(data.iter().flatten().map(|d| d.len() as u64).sum());
         Ok(data)
     }
 
@@ -562,6 +590,17 @@ mod tests {
         assert_eq!(store.list("").unwrap().len(), 2);
         assert!(store.read("missing").unwrap().is_none());
         assert!(start.elapsed() < std::time::Duration::from_millis(100));
+
+        // Reads of several at once wait for all their bytes.
+        let store = Limited::new(Box::new(store), 100 << 10).unwrap();
+        let start = std::time::Instant::now();
+        let ranges = [("a".to_owned(), 0, 10 << 10), ("b".to_owned(), 1, 5)];
+        let read = store.read_ranges(&ranges).unwrap();
+        assert_eq!(read, [vec![1; 10 << 10], vec![2; 5]]);
+        let files = ["b".to_owned(), "missing".to_owned()];
+        let read = store.read_files(&files).unwrap();
+        assert_eq!(read, [Some(vec![2; 10 << 10]), None]);
+        assert!(start.elapsed() >= std::time::Duration::from_millis(190));
     }
 
     #[test]

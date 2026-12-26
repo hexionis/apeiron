@@ -1396,3 +1396,24 @@ ADR 001–008, Aşama 0 başlamadan önce alındı ([VISION.tr.md](VISION.tr.md)
 | Gson yerine Jackson | Gson'un tek olduğu yerde birkaç kütüphane |
 
 **Sonuçlar.** .NET ya da Java'nın eski sürümlerindeki ve Android'deki programlar bu SDK'ları kullanamaz. `--enable-native-access` ile başlatılmayan Java bir uyarı yazar. C# SDK'sı türleri yansımayla okur; bu yüzden Native AOT için değildir.
+
+## ADR-066: Nesneleri sıralı tek bir iş parçacığı yazar, geri yüklenen çok sayıda dosya bir kerede sabitlenir
+
+**Durum:** Kabul edildi (2026-12-27)
+
+**Bağlam.** 128 000 gerçek kaynak dosyada ölçüldüğünde ilk yedek aynı anda tek işlemci kullanıyor, geri yükleme her dosyadan sonra diski bekliyordu. Depolama biçimi, kalıcılık kuralları ([FORMAT.tr.md](FORMAT.tr.md) §9) ve 256 MiB'lık bellek sınırı olduğu gibi kalacaktı.
+
+**Karar.** Çağıran dosyaları okur ve nesnelere ad verir; başka iş parçacıkları onları sıkıştırır ve şifreler; tek bir iş parçacığı onları verildikleri sırayla paketlere yazar. Chunk'lar kendi paketlerine, blob, ağaç ve snapshot'lar birlikte başka paketlere gider; chunk paketi her zaman önce yazılır. Geri yükleme en çok sekiz iş parçacığıyla yazar ve Linux'ta yeni bir klasöre 64 ya da daha çok dosya için her dosya yerine bütün dosya sistemini bir kez sabitler (`syncfs`); başka yerlerde, üzerine yazarken ve FUSE dosya sistemlerinde her dosya eskisi gibi sabitlenir. Bellekteki indeks, karma tablo yerine sıralı bir listedir.
+
+**Gerekçe.** Tek yazıcı, bir nesnenin gösterdiği her şeyden sonra diske ulaşması kuralını korur; bir yazıcı havuzunun bunu yeniden kanıtlaması gerekirdi. Bir arada duran tanımlar çöp toplamanın ve denetimlerin az yer okumasını sağlar. Geri yüklemenin sonucu ancak sabitlemeden sonra bildirilir; bildirilen şey eskisi kadar kalıcıdır.
+
+**Değerlendirilen alternatifler.**
+
+| Alternatif | Neden seçilmedi |
+| --- | --- |
+| Her biri paket yazan birkaç iş parçacığı | Kâğıt üzerinde daha hızlı; bir kesinti, gösterdikleri eksik bir nesne bırakabilirdi |
+| Geri yüklenen dosyaları sabitlememek | "Geri yüklendi" dedikten sonraki bir elektrik kesintisi onları kaybettirebilirdi |
+| Sürümde bağlama zamanı iyileştirmesi (`lto = "thin"`, tek kod üretim birimi) | %10 küçük ve yaklaşık %3 hızlı bir program için 1 dakika yerine 7,5 dakikalık derleme |
+| `panic = "abort"` | Daha küçük; ama C ABI, işler ve sunucu bir paniği hataya çevirir |
+
+**Sonuçlar.** Şimdi ve önceden yazılan paketler karışık durabilir; eski sürümler onları okur. `syncfs`, o dosya sisteminde başka programların kaydedilmemiş bıraktıklarını da yazar; bu yüzden yoğun yazan bir programın yanında geri yükleme daha uzun sürebilir.

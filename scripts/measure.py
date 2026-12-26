@@ -9,7 +9,7 @@ work folder, so it touches no settings, and it does not remove the work folder.
 import argparse
 import json
 import os
-import resource
+import shutil
 import signal
 import subprocess
 import sys
@@ -78,6 +78,11 @@ def main():
     line("Reading the history of that backup", "under 2 s", s, m)
     s, m, _, _ = timed(app + ["search", "99999*", "--in", "many"], env)
     line(f"Finding a file by name among {args.files}", "under 2 s", s, m)
+    s, m, _, _ = timed(app + ["restore", "many", str(work / "files-out")], env)
+    line(f"Restoring those {args.files} files", "—", s, m)
+    shutil.rmtree(work / "files-out")
+    s, m, _, _ = timed(app + ["verify"], env)
+    line("Checking the repository that holds them", "—", s, m)
 
     # One large file.
     big = work / "big"

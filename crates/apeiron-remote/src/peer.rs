@@ -7,12 +7,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apeiron_core::{Error, ObjectId, PeerUrl, Result, Store};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
+
+use crate::MAX_REQUESTS;
 
 /// What the device answers with when something failed.
 #[derive(Serialize, Deserialize)]
@@ -169,7 +172,7 @@ impl PeerStore {
     }
 
     /// Sends a request; `Ok(None)` for "not found".
-    fn send(
+    async fn send(
         &self,
         method: reqwest::Method,
         op: &str,
@@ -177,70 +180,91 @@ impl PeerStore {
         body: Option<Vec<u8>>,
         path: &str,
     ) -> Result<Option<Vec<u8>>> {
-        self.runtime.block_on(async {
-            let address = reqwest::Url::parse_with_params(&format!("{}/{op}", self.base), query)
-                .map_err(|e| self.error(path, e.to_string()))?;
-            let mut request = self.http.request(method, address);
-            if let Some(token) = &self.token {
-                request = request.bearer_auth(token);
+        let address = reqwest::Url::parse_with_params(&format!("{}/{op}", self.base), query)
+            .map_err(|e| self.error(path, e.to_string()))?;
+        let mut request = self.http.request(method, address);
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(body) = body {
+            request = request.body(body);
+        }
+        let response = request.send().await.map_err(|e| {
+            let mut message = e.to_string();
+            let mut source = std::error::Error::source(&e);
+            while let Some(s) = source {
+                message = format!("{message}: {s}");
+                source = s.source();
             }
-            if let Some(body) = body {
-                request = request.body(body);
+            self.error(path, message)
+        })?;
+        let status = response.status();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| self.error(path, e.to_string()))?;
+        if status.is_success() {
+            return Ok(Some(bytes.to_vec()));
+        }
+        if status == reqwest::StatusCode::NOT_FOUND && bytes.is_empty() {
+            return Ok(None);
+        }
+        let wire: WireError = serde_json::from_slice(&bytes)
+            .map_err(|_| self.error(path, format!("the device answered {status}")))?;
+        Err(match wire.kind.as_str() {
+            "ref_conflict" => Error::RefConflict {
+                name: wire.name.unwrap_or_default(),
+                expected: wire.expected,
+                actual: wire.actual,
+            },
+            "ref_locked" => Error::RefLocked {
+                name: wire.name.unwrap_or_default(),
+                lock: self.location(wire.path.as_deref().unwrap_or(path)),
+            },
+            "ref_name_conflict" => Error::RefNameConflict(wire.name.unwrap_or_default()),
+            "invalid_ref_name" => Error::InvalidRefName(wire.name.unwrap_or_default()),
+            "remote_cleaning" => {
+                Error::RemoteCleaning(self.location(wire.path.as_deref().unwrap_or(path)))
             }
-            let response = request.send().await.map_err(|e| {
-                let mut message = e.to_string();
-                let mut source = std::error::Error::source(&e);
-                while let Some(s) = source {
-                    message = format!("{message}: {s}");
-                    source = s.source();
-                }
-                self.error(path, message)
-            })?;
-            let status = response.status();
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|e| self.error(path, e.to_string()))?;
-            if status.is_success() {
-                return Ok(Some(bytes.to_vec()));
-            }
-            if status == reqwest::StatusCode::NOT_FOUND && bytes.is_empty() {
-                return Ok(None);
-            }
-            let wire: WireError = serde_json::from_slice(&bytes).map_err(|_| {
-                self.error(path, format!("the device answered {status}"))
-            })?;
-            Err(match wire.kind.as_str() {
-                "ref_conflict" => Error::RefConflict {
-                    name: wire.name.unwrap_or_default(),
-                    expected: wire.expected,
-                    actual: wire.actual,
-                },
-                "ref_locked" => Error::RefLocked {
-                    name: wire.name.unwrap_or_default(),
-                    lock: self.location(wire.path.as_deref().unwrap_or(path)),
-                },
-                "ref_name_conflict" => Error::RefNameConflict(wire.name.unwrap_or_default()),
-                "invalid_ref_name" => Error::InvalidRefName(wire.name.unwrap_or_default()),
-                "remote_cleaning" => {
-                    Error::RemoteCleaning(self.location(wire.path.as_deref().unwrap_or(path)))
-                }
-                "refused" => Error::InvalidRemote(format!(
-                    "peer {}: {}; this copy cannot show it the repository's key (pair with `apeiron peer serve --pair`, or use an encrypted repository)",
-                    self.url.host, wire.message
-                )),
-                _ => self.error(path, wire.message),
-            })
+            "refused" => Error::InvalidRemote(format!(
+                "peer {}: {}; this copy cannot show it the repository's key (pair with `apeiron peer serve --pair`, or use an encrypted repository)",
+                self.url.host, wire.message
+            )),
+            _ => self.error(path, wire.message),
         })
     }
 
     fn get(&self, op: &str, query: &[(&str, String)], path: &str) -> Result<Option<Vec<u8>>> {
-        self.send(reqwest::Method::GET, op, query, None, path)
+        self.runtime
+            .block_on(self.send(reqwest::Method::GET, op, query, None, path))
     }
 
     fn post(&self, op: &str, query: &[(&str, String)], body: Vec<u8>, path: &str) -> Result<()> {
-        self.send(reqwest::Method::POST, op, query, Some(body), path)
+        self.runtime
+            .block_on(self.send(reqwest::Method::POST, op, query, Some(body), path))
             .map(drop)
+    }
+
+    async fn file(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        let query = [("path", path.to_owned())];
+        self.send(reqwest::Method::GET, "read", &query, None, path)
+            .await
+    }
+
+    async fn range(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+        let query = [
+            ("path", path.to_owned()),
+            ("offset", offset.to_string()),
+            ("len", len.to_string()),
+        ];
+        let bytes = self
+            .send(reqwest::Method::GET, "range", &query, None, path)
+            .await?
+            .ok_or_else(|| self.error(path, "not found"))?;
+        if bytes.len() as u64 != len {
+            return Err(self.error(path, "the device sent fewer bytes than asked"));
+        }
+        Ok(bytes)
     }
 }
 
@@ -257,22 +281,25 @@ impl Store for PeerStore {
     }
 
     fn read(&self, path: &str) -> Result<Option<Vec<u8>>> {
-        self.get("read", &[("path", path.to_owned())], path)
+        self.runtime.block_on(self.file(path))
     }
 
     fn read_range(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
-        let query = [
-            ("path", path.to_owned()),
-            ("offset", offset.to_string()),
-            ("len", len.to_string()),
-        ];
-        let bytes = self
-            .get("range", &query, path)?
-            .ok_or_else(|| self.error(path, "not found"))?;
-        if bytes.len() as u64 != len {
-            return Err(self.error(path, "the device sent fewer bytes than asked"));
-        }
-        Ok(bytes)
+        self.runtime.block_on(self.range(path, offset, len))
+    }
+
+    fn read_ranges(&self, ranges: &[(String, u64, u64)]) -> Result<Vec<Vec<u8>>> {
+        let reads = ranges
+            .iter()
+            .map(|(path, offset, len)| self.range(path, *offset, *len));
+        self.runtime
+            .block_on(stream::iter(reads).buffered(MAX_REQUESTS).try_collect())
+    }
+
+    fn read_files(&self, paths: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        let reads = paths.iter().map(|path| self.file(path));
+        self.runtime
+            .block_on(stream::iter(reads).buffered(MAX_REQUESTS).try_collect())
     }
 
     fn list(&self, dir: &str) -> Result<Vec<String>> {

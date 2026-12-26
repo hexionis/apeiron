@@ -13,6 +13,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use tempfile::TempDir;
@@ -38,14 +39,18 @@ struct Plan {
 }
 
 thread_local! {
-    static PLAN: RefCell<Option<Plan>> = const { RefCell::new(None) };
+    static PLAN: RefCell<Option<Arc<Mutex<Plan>>>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn checkpoint() -> io::Result<()> {
-    PLAN.with_borrow_mut(|plan| {
-        let Some(plan) = plan.as_mut().filter(|p| !p.fired) else {
+    PLAN.with_borrow(|plan| {
+        let Some(plan) = plan else {
             return Ok(());
         };
+        let mut plan = plan.lock().unwrap();
+        if plan.fired {
+            return Ok(());
+        }
         if plan.remaining > 0 {
             plan.remaining -= 1;
             return Ok(());
@@ -59,6 +64,15 @@ pub(crate) fn checkpoint() -> io::Result<()> {
             Fault::DiskFull => Err(io::ErrorKind::StorageFull.into()),
         }
     })
+}
+
+/// `f` for another thread, where the fault armed in this one counts on.
+pub(crate) fn shared<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let plan = PLAN.with_borrow(Clone::clone);
+    move || {
+        PLAN.set(plan);
+        f()
+    }
 }
 
 /// Copies `src` to `dest`; a `src` that does not exist yet copies as an
@@ -198,13 +212,13 @@ fn run_on(
     let path = work.path().join("repo");
     copy_dir(base, &path);
     let mut repo = open(&path).unwrap();
-    PLAN.set(Some(Plan {
+    PLAN.set(Some(Arc::new(Mutex::new(Plan {
         fault: fault(&path),
         remaining: n,
         fired: false,
-    }));
+    }))));
     let result = op(&mut repo);
-    let fired = PLAN.take().is_some_and(|p| p.fired);
+    let fired = PLAN.take().is_some_and(|p| p.lock().unwrap().fired);
     (work, result, fired)
 }
 
@@ -886,16 +900,16 @@ fn every_crash_during_encrypted_init_leaves_no_repository_or_a_whole_one() {
         let path = work.path().join("repo");
         let crash = tempfile::tempdir().unwrap();
         let dest = crash.path().join("repo");
-        PLAN.set(Some(Plan {
+        PLAN.set(Some(Arc::new(Mutex::new(Plan {
             fault: Fault::Crash {
                 repo: path.clone(),
                 dest: dest.clone(),
             },
             remaining: n,
             fired: false,
-        }));
+        }))));
         let result = Repository::init_encrypted(&path, params, PASSWORD);
-        if !PLAN.take().is_some_and(|p| p.fired) {
+        if !PLAN.take().is_some_and(|p| p.lock().unwrap().fired) {
             result.unwrap();
             assert!(open(&path).unwrap().is_encrypted());
             break;
@@ -1044,17 +1058,17 @@ mod transfer {
             copy_dir(base, work.path());
             let crash = tempfile::tempdir().unwrap();
             let mut local = open(&work.path().join("local")).unwrap();
-            PLAN.set(Some(Plan {
+            PLAN.set(Some(Arc::new(Mutex::new(Plan {
                 fault: Fault::Crash {
                     repo: work.path().to_path_buf(),
                     dest: crash.path().to_path_buf(),
                 },
                 remaining: n,
                 fired: false,
-            }));
+            }))));
             let result = op(&mut local, &work.path().join("remote"));
             drop(local);
-            if !PLAN.take().is_some_and(|p| p.fired) {
+            if !PLAN.take().is_some_and(|p| p.lock().unwrap().fired) {
                 result.unwrap();
                 states.push(work);
                 break;

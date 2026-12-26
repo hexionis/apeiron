@@ -1,5 +1,6 @@
 //! Storing a folder as a snapshot.
 
+use std::collections::VecDeque;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ use crate::error::{Error, IoContext, Result};
 use crate::exclude::Exclude;
 use crate::name::Name;
 use crate::os;
+use crate::read_ahead::{ReadAhead, Ticket, WINDOW};
 use crate::sync;
 
 /// What to back up and how to describe the snapshot.
@@ -289,6 +291,7 @@ pub(crate) fn store_folder(
         None => None,
     };
     let mut walk = Walk {
+        ahead: ReadAhead::default(),
         ctl,
         for_sync,
         exclude: &exclude,
@@ -359,7 +362,21 @@ fn scan(
     Ok(())
 }
 
+/// An entry of a folder, looked at before its turn.
+struct Planned<'t> {
+    name: Vec<u8>,
+    path: PathBuf,
+    child: Name,
+    md: io::Result<Metadata>,
+    recorded: Option<&'t TreeEntry>,
+    /// The recorded file, if it did not change.
+    unchanged: Option<EntryKind>,
+    /// The file being read, if it is small and changed.
+    ticket: Option<Ticket>,
+}
+
 struct Walk<'c> {
+    ahead: ReadAhead,
     ctl: &'c Control,
     for_sync: bool,
     exclude: &'c Exclude,
@@ -463,31 +480,48 @@ impl Walk<'_> {
         children.sort();
 
         let mut entries = Vec::with_capacity(children.len());
-        for (name, path) in children {
+        let mut children = children.into_iter();
+        let mut planned = VecDeque::new();
+        loop {
             self.ctl.check()?;
-            let child = rel.join(&name);
-            if self.exclude.matches(&child, &name) {
-                self.excluded += 1;
-                continue;
+            while planned.len() < WINDOW
+                && let Some((name, path)) = children.next()
+            {
+                planned.extend(self.plan(name, path, rel, previous));
             }
-            let md = match fs::symlink_metadata(&path) {
+            let Some(Planned {
+                name,
+                path,
+                child,
+                md,
+                recorded,
+                unchanged,
+                ticket,
+            }) = planned.pop_front()
+            else {
+                break;
+            };
+            // Storing the entries before this one may have taken long.
+            let md = if unchanged.is_none() && ticket.is_none() {
+                fs::symlink_metadata(&path)
+            } else {
+                md
+            };
+            let md = match md {
                 Ok(md) => md,
                 Err(e) => {
                     self.warn(&child, WarningKind::Unreadable, e);
                     continue;
                 }
             };
-            let recorded = previous.and_then(|p| {
-                p.entries
-                    .binary_search_by(|e| e.name.as_slice().cmp(&name))
-                    .ok()
-                    .map(|i| &p.entries[i])
-            });
-            let kind = if md.is_file() {
-                match self.unchanged_file(recorded, &md) {
-                    Some(kind) => Some(kind),
-                    None => self.store_file(writer, &path, &child, &md)?,
-                }
+            let mut xattrs = None;
+            let kind = if let Some(kind) = unchanged {
+                self.count_unchanged(&md);
+                Some(kind)
+            } else if let Some(ticket) = ticket {
+                self.store_read_file(writer, ticket, &path, &child, &md, &mut xattrs)?
+            } else if md.is_file() {
+                self.store_file(writer, &path, &child, &md)?
             } else if md.is_dir() {
                 let before = match recorded.map(|e| &e.kind) {
                     Some(EntryKind::Directory { tree }) => Some(writer.read_tree(tree)?),
@@ -510,9 +544,10 @@ impl Walk<'_> {
             };
             let attrs = os::attrs(&md);
             // Files keep their tags (FORMAT.md §6.3).
-            let xattrs = match kind {
-                EntryKind::File { .. } => crate::tags::read_xattrs(&path),
-                _ => Vec::new(),
+            let xattrs = match (xattrs, &kind) {
+                (Some(xattrs), _) => xattrs,
+                (None, EntryKind::File { .. }) => crate::tags::read_xattrs(&path),
+                (None, _) => Vec::new(),
             };
             entries.push(TreeEntry {
                 name,
@@ -525,8 +560,13 @@ impl Walk<'_> {
             });
         }
         let kept = if self.keep_excluded { previous } else { None };
+        // Those found on the disk are in the order of their names.
+        let found = entries.len();
         for entry in kept.map_or(&[][..], |p| &p.entries) {
-            if entries.iter().any(|e: &TreeEntry| e.name == entry.name) {
+            if entries[..found]
+                .binary_search_by(|e: &TreeEntry| e.name.cmp(&entry.name))
+                .is_ok()
+            {
                 continue;
             }
             let child = rel.join(&entry.name);
@@ -549,9 +589,47 @@ impl Walk<'_> {
         Ok(Some(writer.put_tree(&Tree { entries })?))
     }
 
+    /// Looks at an entry of a folder and starts reading it if it is a small
+    /// file that changed; `None` if it is left out.
+    fn plan<'t>(
+        &mut self,
+        name: Vec<u8>,
+        path: PathBuf,
+        rel: &Name,
+        previous: Option<&'t Tree>,
+    ) -> Option<Planned<'t>> {
+        let child = rel.join(&name);
+        if self.exclude.matches(&child, &name) {
+            self.excluded += 1;
+            return None;
+        }
+        let md = fs::symlink_metadata(&path);
+        let recorded = previous.and_then(|p| {
+            p.entries
+                .binary_search_by(|e| e.name.as_slice().cmp(&name))
+                .ok()
+                .map(|i| &p.entries[i])
+        });
+        let file = md.as_ref().ok().filter(|md| md.is_file());
+        let unchanged = file.and_then(|md| self.unchanged_file(recorded, md));
+        let ticket = match file {
+            Some(md) if unchanged.is_none() => self.ahead.request(&path, md.len()),
+            _ => None,
+        };
+        Some(Planned {
+            name,
+            path,
+            child,
+            md,
+            recorded,
+            unchanged,
+            ticket,
+        })
+    }
+
     /// The recorded file, if its size and time say it did not change. Its
     /// time must be older than the snapshot that recorded it (CLI.md §4).
-    fn unchanged_file(&mut self, recorded: Option<&TreeEntry>, md: &Metadata) -> Option<EntryKind> {
+    fn unchanged_file(&self, recorded: Option<&TreeEntry>, md: &Metadata) -> Option<EntryKind> {
         let newer_than = self.newer_than?;
         let entry = recorded?;
         let EntryKind::File { size, blob } = entry.kind else {
@@ -561,6 +639,11 @@ impl Walk<'_> {
         if size != md.len() || entry.mtime != Some(mtime) || mtime.seconds >= newer_than {
             return None;
         }
+        Some(EntryKind::File { size, blob })
+    }
+
+    fn count_unchanged(&mut self, md: &Metadata) {
+        let size = md.len();
         self.unchanged += 1;
         self.files += 1;
         self.bytes += size;
@@ -568,7 +651,36 @@ impl Walk<'_> {
             p.items_done += 1;
             p.bytes_done += size;
         });
-        Some(EntryKind::File { size, blob })
+    }
+
+    /// Stores a file that was read before its turn; `xattrs` gets those read
+    /// with it.
+    fn store_read_file(
+        &mut self,
+        writer: &mut ObjectWriter<'_>,
+        ticket: Ticket,
+        path: &Path,
+        rel: &Name,
+        before: &Metadata,
+        xattrs: &mut Option<Vec<(Vec<u8>, Vec<u8>)>>,
+    ) -> Result<Option<EntryKind>> {
+        let read = match ticket.wait() {
+            Ok(read) => read,
+            Err(e) => {
+                self.warn(rel, WarningKind::Unreadable, e);
+                return Ok(None);
+            }
+        };
+        if !read.whole {
+            return self.store_file(writer, path, rel, before);
+        }
+        let (size, blob) = writer.put_file(read.data.as_slice())?;
+        *xattrs = Some(read.xattrs);
+        self.ctl.update(|p| {
+            p.current = Some(rel.clone());
+            p.bytes_done += size;
+        });
+        Ok(Some(self.stored_file(rel, before, read.after, size, blob)))
     }
 
     fn store_file(
@@ -600,6 +712,18 @@ impl Walk<'_> {
             Err(e) => return Err(e.into()),
         };
         let after = reader.file.metadata().ok();
+        Ok(Some(self.stored_file(rel, before, after, size, blob)))
+    }
+
+    /// Counts a stored file and warns if it changed meanwhile.
+    fn stored_file(
+        &mut self,
+        rel: &Name,
+        before: &Metadata,
+        after: Option<Metadata>,
+        size: u64,
+        blob: Option<ObjectId>,
+    ) -> EntryKind {
         let changed = after.is_none_or(|after| {
             after.len() != before.len()
                 || after.modified().ok() != before.modified().ok()
@@ -615,7 +739,7 @@ impl Walk<'_> {
         self.files += 1;
         self.bytes += size;
         self.ctl.update(|p| p.items_done += 1);
-        Ok(Some(EntryKind::File { size, blob }))
+        EntryKind::File { size, blob }
     }
 
     fn store_symlink(&mut self, path: &Path, rel: &Name) -> Option<EntryKind> {

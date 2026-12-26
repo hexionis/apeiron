@@ -69,6 +69,17 @@ pub fn switch(
     apeiron_core::validate_ref_name(&state)?;
     let target_tree = repo.read_snapshot(&options.target)?.tree;
     let previous = repo.read_ref(&state)?;
+    let last = match previous {
+        Some(id) => Some(repo.read_snapshot(&id)?),
+        None => None,
+    };
+    // As in a sync, a file whose size and time are those of the last
+    // snapshot is not read.
+    let before = backup::Previous {
+        tree: last.as_ref().map(|s| s.tree),
+        time: last.as_ref().map(|s| s.time),
+        ..backup::Previous::default()
+    };
 
     let mut writer = repo.writer();
     let (folder_tree, warnings) = if options.folder.exists() {
@@ -77,7 +88,7 @@ pub fn switch(
             &options.folder,
             true,
             &options.exclude,
-            backup::Previous::default(),
+            before,
             ctl,
         )?;
         (stored.tree, stored.warnings)
@@ -92,8 +103,8 @@ pub fn switch(
     writer.finish()?;
     let empty = repo.read_tree(&folder_tree)?.entries.is_empty();
 
-    let recorded = match previous {
-        Some(id) => Some(repo.read_snapshot(&id)?.tree),
+    let recorded = match last {
+        Some(last) => Some(last.tree),
         None if empty => None,
         None => known_tree(repo, folder_tree)?,
     };

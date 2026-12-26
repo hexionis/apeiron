@@ -211,6 +211,8 @@ Her **girdi** bir CBOR haritasıdır:
 
 Bir paket, birçok nesnenin saklandığı tek dosyadır. Önerilen boyut 16–64 MiB'tır (format kuralı değil, yazıcı tercihi).
 
+Nesne türlerinin her karışımı geçerlidir. Yazıcı chunk'ları bazı paketlerde, blob, ağaç ve snapshot'ları ise birlikte başka paketlerde tutar; böylece çöp toplama gibi nesneleri dolaşan işler az yer okur. Küçük bir işlemin az sayıdaki tanımı son chunk paketinin sonuna gider. Bitmemiş chunk paketi her zaman öbür türden bir paketten önce yazılır; böylece bir nesne, gösterdiği her şeyden sonra diske ulaşır (bölüm 15.5).
+
 ```text
 ┌──────────────────────────────┐
 │ Başlık (16 bayt)             │
@@ -274,7 +276,7 @@ Kurallar:
 
 - Girdiler `id`'ye göre küçükten büyüğe sıralıdır.
 - Dosya adı = `BLAKE3(dosyanın tüm baytları)`, hex.
-- Okuyucu tüm indeks dosyalarını birleştirir. Bir paket hiçbir indekste yoksa (yarıda kalan yazma), okuyucu onun girdi tablosunu doğrudan okuyabilir.
+- Okuyucu tüm indeks dosyalarını birleştirir. Bir paket hiçbir indekste yoksa (yarıda kalan yazma), okuyucu onun girdi tablosunu doğrudan okuyabilir. Uzun bir yazma belirli sayıda pakette bir indeks ekler; böylece bir kesinti az sayıda böyle paket bırakır ve sonraki yazıcı, hâlâ duranları kendi indeksinde listeler.
 - Doğrulamadan geçemeyen bir indeks dosyası (adı baytlarına uymuyor ya da yapısı geçersiz) deponun açılmasını engellemez. Okuyucu onu yok sayar, kapsadığı paketleri indekssiz paket olarak okur ve bozuk dosyayı bildirir. Adı baytlarına uymayan indekssiz bir paket bildirilir ve atlanır; nesnelerine, başka bir kopyadan onarılana kadar ulaşılamaz.
 - Onarım komutu, sağlam bir indeksi olmayan her paket için tek bir yeni indeks yazar ve ardından bozuk indeks dosyalarını siler. Kendisine bir kopya verilmedikçe (bölüm 8.3) hiçbir zaman paket silmez.
 
@@ -601,18 +603,18 @@ Bir dosya ya tamamen vardır ya hiç yoktur. Koşullu `PUT` yapamayan bir uzak d
 
 1. Yerel depo kilidini paylaşımlı al (bölüm 12). Uzaktaki `config`'i oku. Yoksa uzak depo yenidir: klasörleri oluşturulur, önce `keys/`, sonra `config` yazılır. Yeni bir uzak depo, bölüm 2'deki klasörler dışında boş olmalıdır; başka bir içerik push'u durdurur. `id`'si yereldekinden farklıysa dur: bu başka bir depodur.
 2. Uzaktaki `keys/`'i yereldekiyle aynı yap: önce eksik anahtar dosyalarını yaz, sonra yerelde silinmiş olanları sil.
-3. Uzaktaki indeks dosyalarını oku; birlikte, uzak deponun sahip olduğu nesnelerin kümesini verirler.
-4. Uzaktaki ref'i oku. Yerel ref'in snapshot'ı ya da onun atalarından biri olmayan bir snapshot'ı gösteriyorsa bir çatışmayla dur: uzak depoda bu kopyada olmayan bir geçmiş vardır ve önce pull yapılmalıdır.
+3. Uzaktaki ref'i oku. Yerel ref'in snapshot'ını gösteriyorsa push bitmiştir: o snapshot'tan ulaşılabilen her şey uzak depodadır (15.5). Onun atalarından biri olmayan bir snapshot'ı gösteriyorsa bir çatışmayla dur: uzak depoda bu kopyada olmayan bir geçmiş vardır ve önce pull yapılmalıdır.
+4. Uzaktaki indeks dosyalarını oku; birlikte, uzak deponun sahip olduğu nesnelerin kümesini verirler.
 5. Yerel ref'ten ulaşılabilen nesneleri dolaş. Uzak deponun zaten sahip olduğu bir nesnenin içine girilmez; çünkü ondan ulaşılabilen her şey de oradadır (15.5).
-6. Eksik nesneleri saklandıkları baytlarla, şifrelerini çözmeden, her birini başvurduklarından sonra yeni paketlere kopyala; her paketi, sonra yalnızca o paketin indeksini uzak depoya yaz.
-7. Uzaktaki ref'i, 4. adımda okunan değeri bekleyerek değiştir. Bir klasör uzak deposu her depo gibi reflog tutar; SFTP ve S3 uzak depoları tutmaz ve orada bir ref'in geçmişi, ebeveyn snapshot'larının zinciridir.
+6. Eksik nesneleri saklandıkları baytlarla, şifrelerini çözmeden, her birini başvurduklarından sonra yeni paketlere kopyala: chunk'lar bazı paketlere, blob, tree ve snapshot'lar başka paketlere ya da azsa son chunk'ların arkasına gider. Her paketi, sonra yalnızca o paketin indeksini uzak depoya yaz; doldurulmakta olan chunk paketi, ötekilerin paketinden önce yazılır.
+7. Uzaktaki ref'i, 3. adımda okunan değeri bekleyerek değiştir. Bir klasör uzak deposu her depo gibi reflog tutar; SFTP ve S3 uzak depoları tutmaz ve orada bir ref'in geçmişi, ebeveyn snapshot'larının zinciridir.
 
 ### 15.4 Pull
 
 Pull, push'un adımlarını ters yönde, hedef olarak yerel depoyla çalıştırır:
 
-1. Uzaktaki `config`'in yerel `id`'yi taşıdığını denetle. Uzaktaki indeks dosyalarını ve uzaktaki ref'i oku.
-2. Uzaktaki ref'ten ulaşılabilen nesneleri, tree ve snapshot nesnelerini uzak depodan okuyarak dolaş; yerel deponun sahip olduğu nesnelerin içine girilmez. Bir paketin bitişik bayt aralıkları birlikte okunur.
+1. Uzaktaki `config`'in yerel `id`'yi taşıdığını denetle. Uzaktaki ref'i oku. Yerel depo onun snapshot'ına zaten sahipse kopyalanacak bir şey yoktur (15.5) ve 4. adıma geçilir; değilse uzaktaki indeks dosyalarını oku.
+2. Uzaktaki ref'ten ulaşılabilen nesneleri, tree ve snapshot nesnelerini uzak depodan okuyarak dolaş; yerel deponun sahip olduğu nesnelerin içine girilmez. Bir paketin birbirine yakın bayt aralıkları birlikte, birkaç aralık da aynı anda okunur.
 3. Eksik nesneleri, her birini başvurduklarından sonra, yeni yerel paketlere ve onların indeksine yaz (bölüm 9.2).
 4. Yerel ref'i karşılaştır ve değiştir ile ve bir reflog satırıyla taşı; ama yalnızca ileri. Uzaktaki snapshot yereldekinin atasıysa hiçbir şey yapılmaz; ikisi de ötekinin atası değilse bir çatışmayla dur. Anahtarlar asla pull edilmez.
 
@@ -621,7 +623,7 @@ Pull, push'un adımlarını ters yönde, hedef olarak yerel depoyla çalıştır
 - Kapanış: bir kopya bir nesneye sahipse, ondan ulaşılabilen her nesneye de sahiptir. Her yazıcı bir nesneyi başvurduklarından sonra saklar; push ve pull bunu paketler arasında da yapar, push her paketten sonra bir indeks yazar. Böylece bu kural, indeksi olmayan paketler için de her an geçerlidir.
 - Uzaktaki bir ref, ancak ulaştığı her nesne uzak depoya yazıldıktan sonra değiştirilir (bölüm 9.2'deki gibi).
 - Aynı ref'i aynı anda push eden iki program: koşullu değiştirme birinin kazanmasını sağlar; öteki bir çatışmayla durur ve hiçbir şeyi değiştirmez.
-- Yarıda kalan bir push ya da pull yeniden çalıştırılır. Yazılmakta olan paketten devam eder: yeniden gönderilen en çok o pakettir, yaklaşık 32 MiB'a kadar, tek bir chunk değil. Hiç taşınmayan bir ref için gönderilen nesneler, o kopyanın çöp toplaması onları silene kadar yer kaplar.
+- Yarıda kalan bir push ya da pull yeniden çalıştırılır. Yazılmakta olan paketlerden devam eder: yeniden gönderilen en çok bu ikisidir; biri chunk'ların, biri blob, tree ve snapshot'ların, her biri yaklaşık 32 MiB'a kadar. Hiç taşınmayan bir ref için gönderilen nesneler, o kopyanın çöp toplaması onları silene kadar yer kaplar.
 - Bir uzak kopyanın çöp toplaması 15.8'dedir.
 
 ### 15.6 Klon
@@ -639,8 +641,8 @@ Klon, ikinci bir cihaz için bir uzak depodan yeni bir yerel depo oluşturur ([S
 
 Her ref'i push ya da pull etmek bir replikayı güncel tutar ([REPLICATION.tr.md](REPLICATION.tr.md)). Bu, ada göre sıralanmış her ref için sırayla push ya da pull adımlarıdır; iki farkla:
 
-1. Uzaktaki `config` tüm ref'ler için bir kez denetlenir ve indeks dosyaları bir kez okunur. Push'ta bir ref için yazılan nesneler bu kümeye eklenir; böylece sonraki bir ref onları yeniden kopyalamaz.
-2. Öbür tarafta bu kopyada olmayan snapshot'lar olduğu için reddedilen bir ref (15.3 adım 4, 15.4 adım 4) ref'le birlikte bildirilir ve sonraki ref kopyalanır. Başka her hata, tek bir ref'teki gibi hepsini durdurur.
+1. Uzaktaki `config` tüm ref'ler için bir kez denetlenir; indeks dosyaları da en çok bir kez, bir ref onlara ilk gereksinim duyduğunda okunur. Push'ta bir ref için yazılan nesneler bu kümeye eklenir; böylece sonraki bir ref onları yeniden kopyalamaz.
+2. Öbür tarafta bu kopyada olmayan snapshot'lar olduğu için reddedilen bir ref (15.3 adım 3, 15.4 adım 4) ref'le birlikte bildirilir ve sonraki ref kopyalanır. Başka her hata, tek bir ref'teki gibi hepsini durdurur.
 
 Push yerel ref'leri gönderir; pull uzak deponun listelediği ref'leri alır. İkisi de öbür tarafta olan bir ref'i silmez. 15.5'teki her kural her ref için geçerlidir; böylece bir kesinti her ref'i ya olduğu yerde ya da kopyalandığı yerde bırakır.
 
