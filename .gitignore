@@ -1,3 +1,4 @@
 /target
 __pycache__/
 /plugins/*/target
+/sdk/js/node_modules/

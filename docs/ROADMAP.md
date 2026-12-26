@@ -174,5 +174,5 @@ The owner asked on 2026-12-01 for the work items the documents leave for later, 
 | 18 | A written versioning policy ([API.md](API.md) §6) | Done |
 | 19 | A byte-identical `apeiron` binary (§9, `0.6.0`) | Done on Linux ([SECURITY.md](../SECURITY.md) §4) |
 | 20 | `apeiron mount` on macOS and Windows ([MOUNT.md](MOUNT.md) §3, ADR-063) | Done |
-| 21 | SDKs for Go, C#, Java/Kotlin, Swift, JavaScript/TypeScript and Zig ([SDK.md](SDK.md)) | Waiting |
+| 21 | SDKs for Go, C#, Java/Kotlin, Swift, JavaScript/TypeScript and Zig ([SDK.md](SDK.md)) | Done for Go and JavaScript/TypeScript (ADR-064); the others wait |
 | 22 | Trying MySQL, ZFS, LVM and Kubernetes where this computer can ([CONSISTENT.md](CONSISTENT.md)) | Waiting |

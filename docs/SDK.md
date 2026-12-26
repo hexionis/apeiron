@@ -2,7 +2,7 @@
 
 # Apeiron C ABI and SDKs
 
-> **Status: In progress.** Stage 3 work item 4 ([ROADMAP.md](ROADMAP.md) §5) is done: the C ABI, the Python SDK and the shared conformance suite. The JSON schemas, file content as a stream and the C++ SDK are done; the SDKs of the next wave come later. The decisions behind it are ADR-015, ADR-016 and ADR-024 ([DECISIONS.md](DECISIONS.md)).
+> **Status: In progress.** Stage 3 work item 4 ([ROADMAP.md](ROADMAP.md) §5) is done: the C ABI, the Python SDK and the shared conformance suite. The JSON schemas, file content as a stream and the C++, Go and JavaScript/TypeScript SDKs are done; C#, Java/Kotlin, Swift and Zig come later. The decisions behind it are ADR-015, ADR-016, ADR-024 and ADR-064 ([DECISIONS.md](DECISIONS.md)).
 
 Apeiron is used from many languages through one C interface (the C ABI). Every SDK is a thin layer over that interface; none of them re-implements Apeiron's logic. That way the same operation gives the same result in every language.
 
@@ -12,11 +12,15 @@ Apeiron is used from many languages through one C interface (the C ABI). Every S
 flowchart TB
     PY["Python SDK"]
     CPP["C++ SDK"]
-    OTHER["Go · C# · Java/Kotlin · Swift · JS/TS · Zig"]
+    GO["Go SDK"]
+    JS["JS/TS SDK"]
+    OTHER["C# · Java/Kotlin · Swift · Zig"]
     ABI["C ABI<br/>apeiron-ffi · libapeiron"]
     API["Rust API<br/>apeiron"]
     PY --> ABI
     CPP --> ABI
+    GO --> ABI
+    JS --> ABI
     OTHER --> ABI
     ABI --> API
 ```
@@ -26,7 +30,9 @@ flowchart TB
 | `apeiron-ffi` | Builds `libapeiron` (shared and static library); its C header is `crates/apeiron-ffi/include/apeiron.h` | Done |
 | Python SDK | `sdk/python`, over the C ABI with `ctypes` | Done |
 | C++ SDK | `sdk/cpp`, one header over the C ABI, for C++17 | Done |
-| Conformance suite | `sdk/conformance`, run through the C ABI from Rust and through Python and C++ (section 6) | Done |
+| Go SDK | `sdk/go`, over the C ABI with cgo | Done |
+| JavaScript/TypeScript SDK | `sdk/js`, over the C ABI with Koffi, for Node.js 22 and later | Done |
+| Conformance suite | `sdk/conformance`, run through the C ABI from Rust and through every SDK (section 6) | Done |
 | JSON schemas | `sdk/schema/apeiron.schema.json`: machine-readable description of every request, result, progress and error value (section 3) | Done |
 | Other SDKs | Idiomatic wrappers in each language, generated in part from the schemas | Planned |
 
@@ -120,17 +126,17 @@ In Python, `repo.open_file(snapshot, path)` is a file object, and `repo.add_file
 
 ## 3. Schemas
 
-`sdk/schema/apeiron.schema.json` describes every value that crosses the ABI, as JSON Schema generated from the Rust types and checked into the repository, so that SDKs can generate typed classes instead of writing them by hand: for each operation in `operations`, whether it is `long` and its `request` and `result`, then `progress` and `error`, with the types in `$defs`. A test fails when the file differs from the types (`APEIRON_BLESS=1 cargo test -p apeiron-ffi-rs` writes it anew), and the conformance suite checks every request, result and error it meets against it. A schema change that is not additive raises the minor version of the API before 1.0 and the major version after it ([API.md](API.md) §6).
+`sdk/schema/apeiron.schema.json` describes every value that crosses the ABI, as JSON Schema generated from the Rust types and checked into the repository, so that SDKs can generate typed classes instead of writing them by hand (`sdk/generate.py` writes those of Go and TypeScript, and CI fails when they are out of date): for each operation in `operations`, whether it is `long` and its `request` and `result`, then `progress` and `error`, with the types in `$defs`. A test fails when the file differs from the types (`APEIRON_BLESS=1 cargo test -p apeiron-ffi-rs` writes it anew), and the conformance suite checks every request, result and error it meets against it. A schema change that is not additive raises the minor version of the API before 1.0 and the major version after it ([API.md](API.md) §6).
 
 ## 4. SDK rules
 
 | Rule | Description |
 | --- | --- |
 | No logic of their own | An SDK only converts values and calls the C ABI |
-| Idiomatic | Each SDK follows its language's habits: exceptions per error kind in Python and C++, context managers in Python, RAII in C++ |
-| Typed | Requests and results become typed classes generated from the schemas; until they are generated, Python returns records read by attribute or key, and C++ gives JSON text ([ADR-046](DECISIONS.md#adr-046-the-c-sdk-is-one-header-and-passes-json-as-text)) |
+| Idiomatic | Each SDK follows its language's habits: exceptions per error kind in Python and C++, context managers in Python, RAII in C++; error values for `errors.Is` and a `context` in Go; exceptions, promises and an `AbortSignal` in JavaScript |
+| Typed | Requests and results have types generated from the schemas; as exceptions, Python returns records read by attribute or key, and C++ gives JSON text ([ADR-046](DECISIONS.md#adr-046-the-c-sdk-is-one-header-and-passes-json-as-text)) |
 | Jobs | Every SDK offers `progress()`, `cancel()` and `wait()` with a timeout, plus a convenience that reports progress through the language's own mechanism (iterator, callback, event) on top of polling |
-| Packaging | The program and the library are built and installed with Cargo; the owner chose this over Python wheels (2026-11-06). The Python SDK finds the library through `APEIRON_LIB` |
+| Packaging | The program and the library are built and installed with Cargo; the owner chose this over Python wheels (2026-11-06). The Python and JavaScript SDKs find the library through `APEIRON_LIB`; Go is linked with it. No SDK is in a package registry |
 | Same tests | Every SDK passes the shared conformance suite (section 6) |
 
 ## 5. SDK waves
@@ -139,7 +145,8 @@ In Python, `repo.open_file(snapshot, path)` is a file object, and `repo.add_file
 | --- | --- | --- |
 | First | Rust (the `apeiron` crate itself), C (the ABI), Python | Done |
 | First | C++ | Done |
-| Next | Go, C#, Java/Kotlin, Swift, JavaScript/TypeScript, Zig | Planned |
+| Next | Go, JavaScript/TypeScript | Done |
+| Next | C#, Java/Kotlin, Swift, Zig | Planned |
 
 ### 5.1 Example in Python
 
@@ -177,13 +184,58 @@ int main() try {
 
 Every operation is reached by name with `repo.call` and `repo.start`; `apeiron::json_string` quotes a string for a request. A second request for a job's result is `InternalError`, as at the C ABI.
 
+### 5.3 Example in Go
+
+```go
+repo, err := apeiron.Open("/mnt/backup/apeiron")
+if errors.Is(err, apeiron.ErrKey) {
+	repo, err = apeiron.Unlock("/mnt/backup/apeiron", password)
+}
+if err != nil {
+	return err
+}
+defer repo.Close()
+
+job, err := repo.Backup(apeiron.BackupOptions{Source: "/home/ada/Documents", Ref: "main"})
+if err != nil {
+	return err
+}
+defer job.Close()
+report, err := job.Watch(ctx, 200*time.Millisecond, func(p apeiron.Progress) {
+	fmt.Println(p.ItemsDone, p.BytesDone)
+})
+```
+
+Every operation is a method of its name with typed values, and those that need no repository are functions, such as `apeiron.Clone`; `repo.Call` and `repo.Start` reach any operation by name. In a request, a pointer is a field that may be left out. `job.Wait(ctx)` gives the result, again if asked again, and cancels the job when `ctx` ends first. A `FileReader` is an `io.Reader` and a `FileWriter` an `io.Writer`. `sdk/go/README.md` shows how to link the library.
+
+### 5.4 Example in JavaScript and TypeScript
+
+```ts
+import { NotFoundError, Repository } from "apeiron";
+
+const repo = Repository.open("/mnt/backup/apeiron");
+const job = repo.start("backup", { source: "/home/ada/Documents", ref: "main" });
+for await (const progress of job.watch()) console.log(progress.items_done, progress.bytes_done);
+console.log((await job.wait()).snapshot);
+job.close();
+
+try {
+  repo.call("list", { snapshot: "main", path: "missing" });
+} catch (e) {
+  if (e instanceof NotFoundError) console.error("missing:", e.path);
+}
+repo.close();
+```
+
+`call` and `start` take the name of an operation, and TypeScript knows its request and result. A long operation runs beside JavaScript; `call`, reading and writing return only when they are done, since the library keeps the error of a call for the thread that made it. `wait` takes a `timeout` and an `AbortSignal`, and can be called again. `Readable.from(repo.openFile(…))` is a stream. `sdk/js/README.md` shows how to point the SDK at the library.
+
 ## 6. Conformance suite
 
 | Part | Description | Status |
 | --- | --- | --- |
 | Scenarios | JSON files in `sdk/conformance` that list steps (write a file, open a repository, call or start an operation, read a file) with the expected result or error kind; an expected value matches when the result holds it | Done |
-| Runners | The Rust runner calls the C functions directly; the Python and C++ runners go through their SDKs | Done |
-| CI | All three runners run every scenario on Linux, macOS and Windows; a difference between languages fails the build | Done |
+| Runners | The Rust runner calls the C functions directly; the Python, C++, Go and JavaScript runners go through their SDKs | Done |
+| CI | All five runners run every scenario on Linux, macOS and Windows; a difference between languages fails the build | Done |
 
 ## 7. Limits of the first version
 
@@ -191,4 +243,5 @@ Every operation is reached by name with `repo.call` and `repo.start`; `apeiron::
 | --- | --- |
 | A stream adds a file or reads one; it cannot change a file in place or seek | Not planned: objects never change, and nothing has asked for seeking |
 | No typed classes in Python, no wheels | Not planned; Python stays a thin layer used from a clone of the repository |
+| JavaScript only in Node.js, not in a browser | Not planned: a browser cannot load the library; a page uses the web interface ([WEB.md](WEB.md)) |
 | No remote mode | The same JSON values will be sent to the background service |

@@ -12,7 +12,7 @@ This guide explains how to set up a development environment, which checks every 
 | `docs/` | Documentation, in English (`X.md`) and Turkish (`X.tr.md`) |
 | `plugins/` | The text ([docs/TEXT.md](docs/TEXT.md)) and documents ([docs/SEARCH.md](docs/SEARCH.md) §3) plugins, each a workspace of its own |
 | `scripts/` | The performance measurement ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)) |
-| `sdk/` | The C example, the Python SDK and the shared conformance suite ([docs/SDK.md](docs/SDK.md)) |
+| `sdk/` | The C example, the SDKs of the other languages and the shared conformance suite ([docs/SDK.md](docs/SDK.md)) |
 | `.github/workflows/` | CI: formatting, lints and tests |
 | `LICENSE-MIT`, `LICENSE-APACHE` | The two licences |
 

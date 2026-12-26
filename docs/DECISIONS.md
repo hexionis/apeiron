@@ -1354,3 +1354,24 @@ ADR 001–008 were made before Stage 0 began ([VISION.md](VISION.md)). ADR 009�
 | WebDAV | Windows limits the size of the files |
 
 **Consequences.** Windows needs the feature turned on once by an administrator, and files that were opened lie on its disk until the end of the mount, also those of an encrypted repository. `tokio` is now also used by the mount on macOS. ADR-056 still holds for Linux.
+
+## ADR-064: Go through cgo, Node.js through Koffi, both with generated types
+
+**Status:** Accepted (2026-12-26)
+
+**Context.** Go and JavaScript/TypeScript are the first SDKs of the next wave ([SDK.md](SDK.md) §5). Each needs a way to call the C ABI and the types of about 70 operations. The library keeps the last error of each thread, while Go moves its goroutines between threads and Node.js runs asynchronous native calls on other threads.
+
+**Decision.** Go calls the library with cgo and stays on one thread from a call until its error is read. JavaScript calls it with Koffi (MIT), on its own thread only: short operations return when they are done, and a job, which runs in the library, is asked every few milliseconds whether it ended. `sdk/generate.py` writes the types of both languages from the schema; they are kept in the repository, and CI checks that they are current.
+
+**Rationale.** cgo is part of Go and checks the calls against `apeiron.h`. Koffi brings ready binaries for the systems Apeiron runs on, so using the SDK needs no compiler. Generated types cannot forget an operation or a field.
+
+**Alternatives considered.**
+
+| Alternative | Why not chosen |
+| --- | --- |
+| Loading the library in Go without cgo (purego) | A dependency that works around the runtime of Go; the calls are not checked against the header |
+| `node:ffi`, built into Node.js | Experimental in Node.js 26 and missing before it |
+| Our own Node.js addon | Would have to be compiled and shipped for each system |
+| The library as WebAssembly, also for browsers | It needs files, threads and the network of the system |
+
+**Consequences.** A Go program needs a C compiler to be built. A slow `call` holds the event loop of Node.js, so a server makes it in a worker thread. A change of the schema also needs `sdk/generate.py`.

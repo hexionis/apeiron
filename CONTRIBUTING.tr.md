@@ -12,7 +12,7 @@ Bu rehber geliştirme ortamının nasıl kurulacağını, her değişikliğin ha
 | `docs/` | Belgeler; İngilizce (`X.md`) ve Türkçe (`X.tr.md`) |
 | `plugins/` | Her biri kendi workspace'i olan metin ([docs/TEXT.tr.md](docs/TEXT.tr.md)) ve belgeler ([docs/SEARCH.tr.md](docs/SEARCH.tr.md) §3) eklentileri |
 | `scripts/` | Performans ölçümü ([docs/PERFORMANCE.tr.md](docs/PERFORMANCE.tr.md)) |
-| `sdk/` | C örneği, Python SDK'sı ve ortak uyumluluk testleri ([docs/SDK.tr.md](docs/SDK.tr.md)) |
+| `sdk/` | C örneği, öteki dillerin SDK'ları ve ortak uyumluluk testleri ([docs/SDK.tr.md](docs/SDK.tr.md)) |
 | `.github/workflows/` | CI: biçim, lint ve testler |
 | `LICENSE-MIT`, `LICENSE-APACHE` | İki lisans |
 

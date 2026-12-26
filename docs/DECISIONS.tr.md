@@ -1354,3 +1354,24 @@ ADR 001–008, Aşama 0 başlamadan önce alındı ([VISION.tr.md](VISION.tr.md)
 | WebDAV | Windows dosyaların boyutunu sınırlar |
 
 **Sonuçlar.** Windows'ta özelliğin bir yönetici tarafından bir kez açılması gerekir ve açılan dosyalar, şifreli bir deponunkiler de, bağlama bitene kadar diskinde durur. `tokio` artık macOS'taki bağlamada da kullanılır. ADR-056 Linux için geçerliliğini korur.
+
+## ADR-064: Go cgo ile, Node.js Koffi ile çağırır; ikisinin türleri de üretilir
+
+**Durum:** Kabul edildi (2026-12-26)
+
+**Bağlam.** Go ve JavaScript/TypeScript, sonraki dalganın ilk SDK'larıdır ([SDK.tr.md](SDK.tr.md) §5). Her biri C ABI'yi çağırmanın bir yolunu ve yaklaşık 70 işlemin türlerini ister. Kütüphane son hatayı her iş parçacığı için ayrı tutar; Go ise goroutine'lerini iş parçacıkları arasında taşır, Node.js de eşzamansız yerel çağrıları başka iş parçacıklarında çalıştırır.
+
+**Karar.** Go kütüphaneyi cgo ile çağırır ve bir çağrıdan hatası okunana kadar aynı iş parçacığında kalır. JavaScript onu Koffi (MIT) ile, yalnızca kendi iş parçacığında çağırır: kısa işlemler bitince döner; kütüphanede çalışan bir işe ise birkaç milisaniyede bir bitip bitmediği sorulur. İki dilin türlerini şemadan `sdk/generate.py` yazar; bunlar depoda tutulur ve CI güncel olduklarını denetler.
+
+**Gerekçe.** cgo Go'nun parçasıdır ve çağrıları `apeiron.h` ile karşılaştırır. Koffi, Apeiron'un çalıştığı sistemler için hazır ikililerle gelir; bu yüzden SDK'yı kullanmak derleyici istemez. Üretilen türler bir işlemi ya da alanı unutamaz.
+
+**Değerlendirilen alternatifler.**
+
+| Alternatif | Neden seçilmedi |
+| --- | --- |
+| Kütüphaneyi Go'da cgo olmadan yüklemek (purego) | Go'nun çalışma zamanının çevresinden dolaşan bir bağımlılık; çağrılar başlık dosyasıyla karşılaştırılmaz |
+| Node.js'in içindeki `node:ffi` | Node.js 26'da deneysel, öncesinde yok |
+| Kendi Node.js eklentimiz | Her sistem için derlenmesi ve dağıtılması gerekirdi |
+| Tarayıcılar için de, kütüphanenin WebAssembly hâli | Sistemin dosyalarını, iş parçacıklarını ve ağını ister |
+
+**Sonuçlar.** Bir Go programını derlemek C derleyicisi ister. Yavaş bir `call` Node.js'in olay döngüsünü bekletir; bu yüzden bir sunucu onu worker thread'de yapar. Şemadaki bir değişiklik `sdk/generate.py`'yi de ister.

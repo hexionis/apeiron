@@ -118,5 +118,6 @@ Bu listede olmayan, belgelerin istediği ama yazılmamış işler `docs/ROADMAP.
 - Metin ve belgeler eklentileri ayrı workspace'lerdir: `plugins/text`, `plugins/documents` (`--manifest-path` ile; wasm `--target wasm32-wasip2`). `cargo test`'in eklenti testleri `rustup target add wasm32-wasip2` ister.
 - Belgelerin uyumunu `crates/apeiron-cli/tests/docs.rs` denetler; yeni komut, seçenek, işlem veya crate belgelenmeden `cargo test` geçmez.
 - Python SDK testi: `cargo build -p apeiron-ffi-rs && APEIRON_LIB=target/debug/libapeiron.so PYTHONPATH=sdk/python/src python3 -m unittest discover -s sdk/python/tests`.
+- Go SDK testi: `sdk/go` içinde `CGO_LDFLAGS="-L$PWD/../../target/debug" LD_LIBRARY_PATH=$PWD/../../target/debug go test ./...`; JavaScript SDK testi: `sdk/js` içinde `npm ci` ve `APEIRON_LIB=../../target/debug/libapeiron.so npm test`. Şema değişince türleri `sdk/generate.py` yeniden yazar.
 - FFI belge yorumları ya da istek ve sonuç türleri değişince C başlığı ve `sdk/schema/apeiron.schema.json` `APEIRON_BLESS=1 cargo test -p apeiron-ffi-rs` ile yeniden üretilir.
 - Proje sahibinin kararını gerektiren işler atlanır ve not edilir; parolalar ve kişisel bilgiler hiçbir dosyaya yazılmaz.

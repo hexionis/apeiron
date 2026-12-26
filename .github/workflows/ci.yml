@@ -52,7 +52,7 @@ jobs:
           APEIRON_SFTP_TEST: ${{ runner.os != 'Windows' && '1' || '' }}
       - run: cargo test --manifest-path plugins/text/Cargo.toml
       - run: cargo test --manifest-path plugins/documents/Cargo.toml
-      # The C ABI through the Python and C++ SDKs and a C program (docs/SDK.md).
+      # The C ABI through every SDK and a C program (docs/SDK.md).
       - run: cargo build -p apeiron-ffi-rs
       - name: Python SDK and C example
         shell: bash
@@ -82,6 +82,41 @@ jobs:
             c++ $flags sdk/cpp/tests/run.cpp -L target/debug -lapeiron -Wl,-rpath,"$PWD/target/debug" -o target/cpp/run
             target/cpp/run sdk/conformance
           fi
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: sdk/go/go.mod
+          cache: false
+      - name: Go SDK
+        shell: bash
+        run: |
+          # On Windows, alone: beside it is the static library, which is for another compiler.
+          lib="$PWD/target/debug"
+          if [ "$RUNNER_OS" = Windows ]; then
+            mkdir -p target/go && cp target/debug/apeiron.dll target/go/
+            export PATH="$PWD/target/go:$PATH" CGO_LDFLAGS="-L$(cygpath -m "$PWD/target/go")"
+          else
+            export CGO_LDFLAGS="-L$lib -Wl,-rpath,$lib"
+          fi
+          cd sdk/go
+          go vet ./...
+          go test -v ./...
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: JavaScript SDK
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Windows) lib=apeiron.dll ;;
+            macOS) lib=libapeiron.dylib ;;
+            *) lib=libapeiron.so ;;
+          esac
+          cd sdk/js
+          npm ci --ignore-scripts
+          APEIRON_LIB="../../target/debug/$lib" npm test
+      - name: Generated types are current
+        if: runner.os == 'Linux'
+        run: sdk/generate.py --check
 
   # S3 remotes against LocalStack, an S3-compatible service with conditional writes.
   s3:

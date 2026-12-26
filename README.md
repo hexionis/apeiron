@@ -52,7 +52,7 @@ Each layer uses only the layer directly below it. Details: [docs/ARCHITECTURE.md
 | Public API | `apeiron` | Rust API for all operations ([docs/API.md](docs/API.md) §8) | In progress |
 | System calls | `apeiron-sys` | Operating system calls that need `unsafe` (Windows write-through) | Done |
 | Key management | `apeiron-kms` | Keys held by Vault, AWS KMS, Google Cloud KMS or a PKCS#11 module, and recovery keys split into shares ([docs/KEYS.md](docs/KEYS.md)) | Done |
-| C ABI | `apeiron-ffi` | Stable C interface `libapeiron` with the header `apeiron.h`, and the Python SDK over it ([docs/SDK.md](docs/SDK.md)); may use `unsafe` | Done |
+| C ABI | `apeiron-ffi` | Stable C interface `libapeiron` with the header `apeiron.h`, and the Python, C++, Go and JavaScript/TypeScript SDKs over it ([docs/SDK.md](docs/SDK.md)); may use `unsafe` | Done |
 | CLI | `apeiron-cli` | The `apeiron` command ([docs/CLI.md](docs/CLI.md)) | In progress |
 | Background service | `apeiron-daemon` | Scheduled jobs and the restore test ([docs/DAEMON.md](docs/DAEMON.md)) | Done |
 | Desktop interface | `apeiron-server`, `apeiron-desktop` | Pages, a local server and a window for backing up and restoring without the command line ([docs/DESKTOP.md](docs/DESKTOP.md)) | Done |

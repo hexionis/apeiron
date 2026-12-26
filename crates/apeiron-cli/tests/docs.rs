@@ -22,7 +22,7 @@ fn markdown_files() -> Vec<PathBuf> {
             let path = entry.unwrap().path();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             if path.is_dir() {
-                if name != "target" && !name.starts_with('.') {
+                if name != "target" && name != "node_modules" && !name.starts_with('.') {
                     walk(&path, found);
                 }
             } else if name.ends_with(".md") && name != "CLAUDE.md" {

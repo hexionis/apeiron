@@ -174,5 +174,5 @@ Proje sahibi 2026-12-01'de belgelerin sonraya bıraktığı işlerin bu sırayla
 | 18 | Yazılı bir sürümleme politikası ([API.tr.md](API.tr.md) §6) | Tamamlandı |
 | 19 | Bayt bayt aynı `apeiron` ikilisi (§9, `0.6.0`) | Linux'ta tamamlandı ([SECURITY.tr.md](../SECURITY.tr.md) §4) |
 | 20 | macOS ve Windows'ta `apeiron mount` ([MOUNT.tr.md](MOUNT.tr.md) §3, ADR-063) | Tamamlandı |
-| 21 | Go, C#, Java/Kotlin, Swift, JavaScript/TypeScript ve Zig SDK'ları ([SDK.tr.md](SDK.tr.md)) | Bekliyor |
+| 21 | Go, C#, Java/Kotlin, Swift, JavaScript/TypeScript ve Zig SDK'ları ([SDK.tr.md](SDK.tr.md)) | Go ve JavaScript/TypeScript tamamlandı (ADR-064); diğerleri bekliyor |
 | 22 | MySQL, ZFS, LVM ve Kubernetes'i bu bilgisayarın izin verdiği yerde denemek ([CONSISTENT.tr.md](CONSISTENT.tr.md)) | Bekliyor |

@@ -2,7 +2,7 @@
 
 # Apeiron C ABI ve SDK'lar
 
-> **Durum: Devam ediyor.** Aşama 3'ün 4. işi ([ROADMAP.tr.md](ROADMAP.tr.md) §5) tamamlandı: C ABI, Python SDK'sı ve ortak uygunluk test paketi. JSON şemaları, akış olarak dosya içeriği ve C++ SDK'sı tamamlandı; sonraki dalganın SDK'ları daha sonra gelir. Arkasındaki kararlar ADR-015, ADR-016 ve ADR-024'tür ([DECISIONS.tr.md](DECISIONS.tr.md)).
+> **Durum: Devam ediyor.** Aşama 3'ün 4. işi ([ROADMAP.tr.md](ROADMAP.tr.md) §5) tamamlandı: C ABI, Python SDK'sı ve ortak uygunluk test paketi. JSON şemaları, akış olarak dosya içeriği ve C++, Go ve JavaScript/TypeScript SDK'ları tamamlandı; C#, Java/Kotlin, Swift ve Zig daha sonra gelir. Arkasındaki kararlar ADR-015, ADR-016, ADR-024 ve ADR-064'tür ([DECISIONS.tr.md](DECISIONS.tr.md)).
 
 Apeiron, tek bir C arayüzü (C ABI) üzerinden birçok dilden kullanılır. Her SDK bu arayüzün üzerinde ince bir katmandır; hiçbiri Apeiron'un mantığını yeniden yazmaz. Böylece aynı işlem her dilde aynı sonucu verir.
 
@@ -12,11 +12,15 @@ Apeiron, tek bir C arayüzü (C ABI) üzerinden birçok dilden kullanılır. Her
 flowchart TB
     PY["Python SDK"]
     CPP["C++ SDK"]
-    OTHER["Go · C# · Java/Kotlin · Swift · JS/TS · Zig"]
+    GO["Go SDK"]
+    JS["JS/TS SDK"]
+    OTHER["C# · Java/Kotlin · Swift · Zig"]
     ABI["C ABI<br/>apeiron-ffi · libapeiron"]
     API["Rust API<br/>apeiron"]
     PY --> ABI
     CPP --> ABI
+    GO --> ABI
+    JS --> ABI
     OTHER --> ABI
     ABI --> API
 ```
@@ -26,7 +30,9 @@ flowchart TB
 | `apeiron-ffi` | `libapeiron`'u (paylaşılan ve statik kütüphane) üretir; C başlık dosyası `crates/apeiron-ffi/include/apeiron.h`'dir | Tamamlandı |
 | Python SDK | `sdk/python`; C ABI'yi `ctypes` ile kullanır | Tamamlandı |
 | C++ SDK | `sdk/cpp`; C ABI üzerinde tek başlık dosyası, C++17 için | Tamamlandı |
-| Uygunluk test paketi | `sdk/conformance`; Rust'tan C ABI üzerinden, Python ve C++ üzerinden çalıştırılır (bölüm 6) | Tamamlandı |
+| Go SDK | `sdk/go`; C ABI'yi cgo ile kullanır | Tamamlandı |
+| JavaScript/TypeScript SDK | `sdk/js`; C ABI'yi Koffi ile kullanır, Node.js 22 ve sonrası için | Tamamlandı |
+| Uygunluk test paketi | `sdk/conformance`; Rust'tan C ABI üzerinden ve her SDK üzerinden çalıştırılır (bölüm 6) | Tamamlandı |
 | JSON şemaları | `sdk/schema/apeiron.schema.json`: her istek, sonuç, ilerleme ve hata değerinin makinece okunabilir tanımı (bölüm 3) | Tamamlandı |
 | Diğer SDK'lar | Her dilde o dile uygun sarmalayıcılar; bir kısmı şemalardan üretilir | Planlandı |
 
@@ -120,17 +126,17 @@ Python'da `repo.open_file(snapshot, path)` bir dosya nesnesidir; `repo.add_file(
 
 ## 3. Şemalar
 
-`sdk/schema/apeiron.schema.json`, ABI'yi geçen her değeri Rust türlerinden üretilen ve depoya eklenen JSON Schema olarak tanımlar; böylece SDK'lar tipli sınıflarını elle yazmak yerine üretebilir: `operations` içinde her işlem için `long` olup olmadığı, `request` ve `result`, ardından `progress` ve `error`, türler de `$defs` içinde. Dosya türlerden farklıysa bir test başarısız olur (`APEIRON_BLESS=1 cargo test -p apeiron-ffi-rs` onu yeniden yazar) ve uygunluk paketi karşılaştığı her isteği, sonucu ve hatayı ona karşı denetler. Eklemeli olmayan bir şema değişikliği, 1.0'dan önce API'nin ara sürümünü, sonra ana sürümünü yükseltir ([API.tr.md](API.tr.md) §6).
+`sdk/schema/apeiron.schema.json`, ABI'yi geçen her değeri Rust türlerinden üretilen ve depoya eklenen JSON Schema olarak tanımlar; böylece SDK'lar tipli sınıflarını elle yazmak yerine üretebilir (Go ve TypeScript'inkileri `sdk/generate.py` yazar, güncel değillerse CI başarısız olur): `operations` içinde her işlem için `long` olup olmadığı, `request` ve `result`, ardından `progress` ve `error`, türler de `$defs` içinde. Dosya türlerden farklıysa bir test başarısız olur (`APEIRON_BLESS=1 cargo test -p apeiron-ffi-rs` onu yeniden yazar) ve uygunluk paketi karşılaştığı her isteği, sonucu ve hatayı ona karşı denetler. Eklemeli olmayan bir şema değişikliği, 1.0'dan önce API'nin ara sürümünü, sonra ana sürümünü yükseltir ([API.tr.md](API.tr.md) §6).
 
 ## 4. SDK kuralları
 
 | Kural | Açıklama |
 | --- | --- |
 | Kendi mantığı yok | Bir SDK yalnızca değerleri dönüştürür ve C ABI'yi çağırır |
-| Dile uygun | Her SDK kendi dilinin alışkanlıklarına uyar: Python ve C++'ta hata türü başına istisna, Python'da context manager, C++'ta RAII |
-| Tipli | İstekler ve sonuçlar şemalardan üretilen tipli sınıflar olur; üretilene kadar Python, alan adıyla ya da anahtarla okunan kayıtlar döndürür, C++ ise JSON metni verir ([ADR-046](DECISIONS.tr.md#adr-046-c-sdksı-tek-başlık-dosyasıdır-ve-jsonı-metin-olarak-geçirir)) |
+| Dile uygun | Her SDK kendi dilinin alışkanlıklarına uyar: Python ve C++'ta hata türü başına istisna, Python'da context manager, C++'ta RAII; Go'da `errors.Is` için hata değerleri ve `context`; JavaScript'te istisnalar, promise'ler ve `AbortSignal` |
+| Tipli | İsteklerin ve sonuçların türleri şemalardan üretilir; istisna olarak Python, alan adıyla ya da anahtarla okunan kayıtlar döndürür, C++ ise JSON metni verir ([ADR-046](DECISIONS.tr.md#adr-046-c-sdksı-tek-başlık-dosyasıdır-ve-jsonı-metin-olarak-geçirir)) |
 | İşler | Her SDK `progress()`, `cancel()` ve zaman aşımlı `wait()` sunar; ayrıca sorgulamanın üzerine, ilerlemeyi dilin kendi yöntemiyle (yineleyici, geri çağrı, olay) bildiren bir kolaylık ekler |
-| Paketleme | Program ve kütüphane Cargo ile derlenir ve kurulur; proje sahibi bunu Python wheel'lerine tercih etti (2026-11-06). Python SDK'sı kütüphaneyi `APEIRON_LIB` ile bulur |
+| Paketleme | Program ve kütüphane Cargo ile derlenir ve kurulur; proje sahibi bunu Python wheel'lerine tercih etti (2026-11-06). Python ve JavaScript SDK'ları kütüphaneyi `APEIRON_LIB` ile bulur; Go ona bağlanarak derlenir. Hiçbir SDK bir paket kayıt sitesinde değildir |
 | Aynı testler | Her SDK ortak uygunluk test paketinden geçer (bölüm 6) |
 
 ## 5. SDK dalgaları
@@ -139,7 +145,8 @@ Python'da `repo.open_file(snapshot, path)` bir dosya nesnesidir; `repo.add_file(
 | --- | --- | --- |
 | İlk | Rust (`apeiron` crate'inin kendisi), C (ABI), Python | Tamamlandı |
 | İlk | C++ | Tamamlandı |
-| Sonraki | Go, C#, Java/Kotlin, Swift, JavaScript/TypeScript, Zig | Planlandı |
+| Sonraki | Go, JavaScript/TypeScript | Tamamlandı |
+| Sonraki | C#, Java/Kotlin, Swift, Zig | Planlandı |
 
 ### 5.1 Python ile örnek
 
@@ -177,13 +184,58 @@ int main() try {
 
 Her işleme `repo.call` ve `repo.start` ile adıyla ulaşılır; `apeiron::json_string` bir metni istek için tırnaklar. Bir işin sonucunu ikinci kez istemek, C ABI'de olduğu gibi `InternalError` verir.
 
+### 5.3 Go ile örnek
+
+```go
+repo, err := apeiron.Open("/mnt/backup/apeiron")
+if errors.Is(err, apeiron.ErrKey) {
+	repo, err = apeiron.Unlock("/mnt/backup/apeiron", password)
+}
+if err != nil {
+	return err
+}
+defer repo.Close()
+
+job, err := repo.Backup(apeiron.BackupOptions{Source: "/home/ada/Documents", Ref: "main"})
+if err != nil {
+	return err
+}
+defer job.Close()
+report, err := job.Watch(ctx, 200*time.Millisecond, func(p apeiron.Progress) {
+	fmt.Println(p.ItemsDone, p.BytesDone)
+})
+```
+
+Her işlem, kendi adıyla ve tipli değerlerle bir yöntemdir; depo istemeyenler `apeiron.Clone` gibi işlevlerdir. `repo.Call` ve `repo.Start` her işleme adıyla ulaşır. Bir istekte işaretçi, boş bırakılabilen alandır. `job.Wait(ctx)` sonucu verir, yeniden sorulursa yeniden verir ve `ctx` önce biterse işi iptal eder. `FileReader` bir `io.Reader`, `FileWriter` bir `io.Writer`'dır. `sdk/go/README.tr.md`, kütüphaneye nasıl bağlanılacağını gösterir.
+
+### 5.4 JavaScript ve TypeScript ile örnek
+
+```ts
+import { NotFoundError, Repository } from "apeiron";
+
+const repo = Repository.open("/mnt/backup/apeiron");
+const job = repo.start("backup", { source: "/home/ada/Documents", ref: "main" });
+for await (const progress of job.watch()) console.log(progress.items_done, progress.bytes_done);
+console.log((await job.wait()).snapshot);
+job.close();
+
+try {
+  repo.call("list", { snapshot: "main", path: "missing" });
+} catch (e) {
+  if (e instanceof NotFoundError) console.error("missing:", e.path);
+}
+repo.close();
+```
+
+`call` ve `start` bir işlemin adını alır; TypeScript onun isteğini ve sonucunu bilir. Uzun bir işlem JavaScript'in yanında çalışır; `call`, okuma ve yazma ise ancak bitince döner, çünkü kütüphane bir çağrının hatasını onu yapan iş parçacığı için tutar. `wait` bir `timeout` ve bir `AbortSignal` alır, yeniden çağrılabilir. `Readable.from(repo.openFile(…))` bir akıştır. `sdk/js/README.tr.md`, SDK'nın kütüphaneyi nasıl bulacağını gösterir.
+
 ## 6. Uygunluk test paketi
 
 | Parça | Açıklama | Durum |
 | --- | --- | --- |
 | Senaryolar | `sdk/conformance` içinde, adımları (dosya yaz, depo aç, işlem çağır ya da başlat, dosya oku) beklenen sonuç ya da hata türüyle listeleyen JSON dosyaları; beklenen değer, sonuç onu içerdiğinde uyar | Tamamlandı |
-| Çalıştırıcılar | Rust çalıştırıcısı C işlevlerini doğrudan çağırır; Python ve C++ çalıştırıcıları kendi SDK'ları üzerinden gider | Tamamlandı |
-| CI | Üç çalıştırıcı da her senaryoyu Linux, macOS ve Windows'ta çalıştırır; diller arasındaki bir fark derlemeyi başarısız yapar | Tamamlandı |
+| Çalıştırıcılar | Rust çalıştırıcısı C işlevlerini doğrudan çağırır; Python, C++, Go ve JavaScript çalıştırıcıları kendi SDK'ları üzerinden gider | Tamamlandı |
+| CI | Beş çalıştırıcı da her senaryoyu Linux, macOS ve Windows'ta çalıştırır; diller arasındaki bir fark derlemeyi başarısız yapar | Tamamlandı |
 
 ## 7. İlk sürümün sınırları
 
@@ -191,4 +243,5 @@ Her işleme `repo.call` ve `repo.start` ile adıyla ulaşılır; `apeiron::json_
 | --- | --- |
 | Akış bir dosya ekler ya da okur; bir dosyayı yerinde değiştiremez ya da içinde atlayamaz | Planlanmıyor: nesneler değişmez ve atlamayı isteyen bir şey yok |
 | Python'da tipli sınıflar ve wheel yok | Planlanmıyor; Python, deponun bir kopyasından kullanılan ince bir katman olarak kalır |
+| JavaScript yalnızca Node.js'te, tarayıcıda değil | Planlanmıyor: tarayıcı kütüphaneyi yükleyemez; bir sayfa web arayüzünü kullanır ([WEB.tr.md](WEB.tr.md)) |
 | Uzak kullanım yok | Aynı JSON değerler arka plan hizmetine gönderilecek |
