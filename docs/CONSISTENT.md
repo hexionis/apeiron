@@ -19,13 +19,13 @@ apeiron backup --source docker:pgdata --pause
 | Source | What is backed up | Made by | Needs | Tried |
 | --- | --- | --- | --- | --- |
 | `postgres:<database or connection>` | A plain SQL dump, `<database>.sql` | `pg_dump`, which reads one snapshot of the database | The password from `PGPASSWORD` or `~/.pgpass`; `pg_dump` at least as new as the server | Yes, PostgreSQL 17 |
-| `mysql:<database>` | A plain SQL dump, `<database>.sql` | `mysqldump` or `mariadb-dump` with `--single-transaction` | The password from `~/.my.cnf` or `MYSQL_PWD` | No |
+| `mysql:<database>` | A plain SQL dump, `<database>.sql` | `mysqldump` or `mariadb-dump` with `--single-transaction` | The password from `~/.my.cnf` or `MYSQL_PWD`; the rights `SELECT`, `SHOW VIEW`, `TRIGGER` and `EVENT` on the database, and `SHOW_ROUTINE`, without which procedures and functions are left out without a word | Yes, MySQL 8.0 |
 | `mongodb:<database or connection string>` | A folder per database with a BSON file per collection, not compressed; a connection string without a database dumps them all | `mongodump`; each collection is read at one moment | The user and password in the connection string; the MongoDB Database Tools | Yes, MongoDB 8.0 |
 | `btrfs:<subvolume>` | A read-only snapshot, made beside the subvolume | `btrfs subvolume snapshot -r` | A subvolume; deleting the snapshot needs root, or else it is made writable and removed by its owner | Yes |
-| `zfs:<dataset>` | The snapshot, read through `.zfs/snapshot` | `zfs snapshot`, `zfs destroy` | Rights on the dataset (`zfs allow`) or root | No |
-| `lvm:<group>/<volume>` | A snapshot volume of a tenth of the origin, mounted read-only | `lvcreate --snapshot`, `mount`, `lvremove` | Root and room in the volume group | No |
+| `zfs:<dataset>` | The snapshot of this dataset, not of those below it, read through `.zfs/snapshot`; mounted for the backup if the dataset is not mounted or its mount point is `legacy` | `zfs snapshot`, `zfs destroy`, `mount` | The rights `snapshot`, `destroy` and `mount` on the dataset (`zfs allow`) or root; root for one that has to be mounted | Yes, OpenZFS 2.2 |
+| `lvm:<group>/<volume>` | A snapshot volume of a tenth of the origin, mounted read-only | `lvcreate --snapshot`, `mount`, `lvremove` | Root and room in the volume group. If more than that tenth changes during the backup, LVM drops the snapshot, and the backup fails and says that it is incomplete | Yes, ext4 and XFS |
 | `docker:<volume>` | The volume as a tar archive, imported (CLI.md §4.2) | A `busybox` container that mounts it read-only | Docker; `--pause` pauses the containers using the volume while it is read | Yes |
-| `kubernetes:<namespace>/<claim>` | The persistent volume as a tar archive, imported | A helper pod with the claim mounted read-only, removed afterwards | `kubectl` with rights to run pods; a claim of one node can be read only where that node can run the pod | No |
+| `kubernetes:<namespace>/<claim>` | The persistent volume as a tar archive, imported | A helper pod with the claim mounted read-only, removed afterwards | `kubectl` with rights to run pods; a claim of one node can be read only where that node can run the pod; a namespace that enforces the `restricted` pod security standard refuses the pod, which reads as root | Yes, k3s 1.37 |
 | `vss:<folder>` | The folder in a Volume Shadow Copy of its drive | Windows' shadow copy service through PowerShell | Administrator rights | No |
 
 A dump of plain SQL changes little from day to day, so its chunks deduplicate (FORMAT.md §7); a compressed dump would be new each time. Dumps and archives are written into the repository's `tmp/` folder, which needs room for one of them.
@@ -36,7 +36,7 @@ A dump of plain SQL changes little from day to day, so its chunks deduplicate (F
 | --- | --- |
 | Restoring into a database | Restore the dump and load it with `psql`, `mysql` or `mongorestore`, as for any dump |
 | Other databases, such as Redis or SQLite | Later; a job can back up the folder a dump program writes |
-| Trying the sources marked "No" on real systems | With the first users of each |
+| Trying `vss` on a real system | With its first users |
 
 ## 4. Crates
 

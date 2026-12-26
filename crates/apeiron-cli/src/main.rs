@@ -3109,6 +3109,10 @@ fn run(cli: Cli, out: &Output) -> Result<u8, Failure> {
                     format::bytes(r.new_bytes),
                 );
             });
+            if let Some(p) = &prepared {
+                p.check()
+                    .map_err(|e| apeiron::Error::new(apeiron::ErrorKind::Io, e.to_string()))?;
+            }
             let code = warnings_exit(out, &report.warnings);
             let Some(alarm) = &report.alarm else {
                 return Ok(code);

@@ -208,7 +208,31 @@ enum Undo {
 pub struct Prepared {
     pub path: PathBuf,
     pub tar: bool,
+    /// The LVM snapshot that is read, as `<group>/<volume>`.
+    lvm: Option<String>,
     undo: Vec<Undo>,
+}
+
+impl Prepared {
+    /// Whether the source held out until the end of the backup. LVM drops a
+    /// snapshot whose room is full, and the files not read yet are then gone.
+    pub fn check(&self) -> Result<()> {
+        let Some(volume) = &self.lvm else {
+            return Ok(());
+        };
+        let state = run(
+            "lvs",
+            &["--noheadings", "-o", "lv_snapshot_invalid", volume],
+        )?;
+        if String::from_utf8_lossy(&state).trim().is_empty() {
+            return Ok(());
+        }
+        Err(failed(
+            "lvm",
+            "the volume changed so much during the backup that its snapshot ran out of room; \
+             the backup is incomplete, make another at a quieter time",
+        ))
+    }
 }
 
 impl Drop for Prepared {
@@ -246,6 +270,7 @@ pub fn prepare(source: &Source, tmp: &Path, pause: bool) -> Result<Prepared> {
     let mut prepared = Prepared {
         path: PathBuf::new(),
         tar: false,
+        lvm: None,
         undo: Vec::new(),
     };
     match source {
@@ -272,6 +297,9 @@ pub fn prepare(source: &Source, tmp: &Path, pause: bool) -> Result<Prepared> {
                 "--single-transaction",
                 "--routines",
                 "--triggers",
+                "--events",
+                // They would need the PROCESS right and hold no data.
+                "--no-tablespaces",
                 &result,
                 "--databases",
                 database,
@@ -322,7 +350,20 @@ pub fn prepare(source: &Source, tmp: &Path, pause: bool) -> Result<Prepared> {
             )?)
             .trim()
             .to_owned();
-            prepared.path = Path::new(&mountpoint).join(".zfs/snapshot").join(&id);
+            let path = Path::new(&mountpoint).join(".zfs/snapshot").join(&id);
+            // A dataset that is not mounted, or mounted by hand (`legacy`),
+            // is not there: its snapshot is mounted instead.
+            if path.is_absolute() && path.is_dir() {
+                prepared.path = path;
+            } else {
+                let dir = tmp.join(&id);
+                fs::create_dir(&dir).map_err(|e| failed(&dir.display().to_string(), e))?;
+                prepared.undo.push(Undo::Remove(dir.clone()));
+                let d = dir.to_string_lossy().into_owned();
+                run("mount", &["-t", "zfs", "-o", "ro", &snapshot, &d])?;
+                prepared.undo.push(Undo::Command("umount".into(), vec![d]));
+                prepared.path = dir;
+            }
         }
         Source::Lvm(volume) => {
             let group = volume.split('/').next().unwrap_or_default();
@@ -338,6 +379,7 @@ pub fn prepare(source: &Source, tmp: &Path, pause: bool) -> Result<Prepared> {
                 ],
             )?;
             let device = format!("/dev/{group}/{id}");
+            prepared.lvm = Some(format!("{group}/{id}"));
             prepared.undo.push(Undo::Command(
                 "lvremove".into(),
                 vec!["--yes".into(), format!("{group}/{id}")],
@@ -402,6 +444,13 @@ pub fn prepare(source: &Source, tmp: &Path, pause: bool) -> Result<Prepared> {
             })
             .to_string();
             let ns = format!("--namespace={namespace}");
+            // A pod would wait for a claim that is not there. Who may run pods
+            // may still not be allowed to ask, so only this answer counts.
+            if let Err(e) = run("kubectl", &[&ns, "get", "pvc", claim])
+                && e.to_string().contains("(NotFound)")
+            {
+                return Err(e);
+            }
             run(
                 "kubectl",
                 &[

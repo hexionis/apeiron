@@ -528,6 +528,10 @@ fn try_run(job: &Job, stop: &AtomicBool) -> apeiron::Result<(RunResult, String)>
             request.exclude = exclude.clone();
             request.alarm_percent = *alarm_percent;
             let report = wait(repo.backup(request)?, stop)?;
+            if let Some(Err(e)) = prepared.as_ref().map(|p| p.check()) {
+                let text = format!("snapshot {}: {e}; not pushed", short(&report.snapshot));
+                return Ok((RunResult::Failed, text));
+            }
             // The copies elsewhere keep what they had: nothing is pushed,
             // and the job fails so that its webhooks tell (CLI.md §4.3).
             if let Some(alarm) = &report.alarm {

@@ -141,7 +141,7 @@ The owner asked on 2026-11-20 for these features, for personal developers and or
 | `0.8.0` | `apeiron mount`: every snapshot as a read-only folder through FUSE (Linux), NFS (macOS) and ProjFS (Windows) ([MOUNT.md](MOUNT.md)) | Done; macOS and Windows after `0.14.0` (§10) |
 | `0.9.0` | Importing restic and Borg repositories, and the large files of Git LFS ([CLI.md](CLI.md) §4.4, [GIT.md](GIT.md) §2.3) | Done |
 | `0.10.0` | Checkpoints for AI agents, undoing an agent's work, and an MCP server for history, diff and search ([AGENTS.md](AGENTS.md)) | Done |
-| `0.11.0` | Application-consistent backups: PostgreSQL and MySQL dumps, Windows VSS, btrfs, ZFS and LVM snapshots, Docker volumes, Kubernetes volumes ([CONSISTENT.md](CONSISTENT.md)) | Done; PostgreSQL, btrfs and Docker were tried, the others not yet |
+| `0.11.0` | Application-consistent backups: PostgreSQL and MySQL dumps, Windows VSS, btrfs, ZFS and LVM snapshots, Docker volumes, Kubernetes volumes ([CONSISTENT.md](CONSISTENT.md)) | Done; all were tried except Windows VSS |
 | `0.12.0` | Key management: AWS and GCP KMS, HashiCorp Vault, PKCS#11 HSMs, key rotation, a recovery key split K of N with Shamir's scheme ([KEYS.md](KEYS.md)) | Done; Vault, AWS KMS and PKCS#11 were tried, Google Cloud KMS not yet |
 | `0.13.0` | An rclone backend, for the storage services rclone reaches ([CLI.md](CLI.md) §2.2) | Done |
 | `0.14.0` | OpenTelemetry traces ([DAEMON.md](DAEMON.md) §9) | Done; tried with Jaeger 2.11 |
@@ -175,4 +175,4 @@ The owner asked on 2026-12-01 for the work items the documents leave for later, 
 | 19 | A byte-identical `apeiron` binary (§9, `0.6.0`) | Done on Linux ([SECURITY.md](../SECURITY.md) §4) |
 | 20 | `apeiron mount` on macOS and Windows ([MOUNT.md](MOUNT.md) §3, ADR-063) | Done |
 | 21 | SDKs for Go, C#, Java/Kotlin, Swift, JavaScript/TypeScript and Zig ([SDK.md](SDK.md)) | Done for Go and JavaScript/TypeScript (ADR-064); the others wait |
-| 22 | Trying MySQL, ZFS, LVM and Kubernetes where this computer can ([CONSISTENT.md](CONSISTENT.md)) | Waiting |
+| 22 | Trying MySQL, ZFS, LVM and Kubernetes where this computer can ([CONSISTENT.md](CONSISTENT.md)) | Done, in a virtual machine; what failed there was fixed |

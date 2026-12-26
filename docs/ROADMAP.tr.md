@@ -141,7 +141,7 @@ Proje sahibi 2026-11-20'de hem kişisel geliştiriciler hem kurumlar için bu ö
 | `0.8.0` | `apeiron mount`: her snapshot'ı FUSE (Linux), NFS (macOS) ve ProjFS (Windows) ile salt okunur bir klasör olarak açma ([MOUNT.tr.md](MOUNT.tr.md)) | Tamamlandı; macOS ve Windows `0.14.0`'dan sonra (§10) |
 | `0.9.0` | restic ve Borg depolarını ve Git LFS'in büyük dosyalarını içe aktarma ([CLI.tr.md](CLI.tr.md) §4.4, [GIT.tr.md](GIT.tr.md) §2.3) | Tamamlandı |
 | `0.10.0` | Yapay zekâ ajanları için kontrol noktaları, bir ajanın işini geri alma, geçmiş, fark ve arama için bir MCP sunucusu ([AGENTS.tr.md](AGENTS.tr.md)) | Tamamlandı |
-| `0.11.0` | Uygulama tutarlı yedek: PostgreSQL ve MySQL dökümleri, Windows VSS, btrfs, ZFS ve LVM snapshot'ları, Docker birimleri, Kubernetes birimleri ([CONSISTENT.tr.md](CONSISTENT.tr.md)) | Tamamlandı; PostgreSQL, btrfs ve Docker denendi, diğerleri henüz değil |
+| `0.11.0` | Uygulama tutarlı yedek: PostgreSQL ve MySQL dökümleri, Windows VSS, btrfs, ZFS ve LVM snapshot'ları, Docker birimleri, Kubernetes birimleri ([CONSISTENT.tr.md](CONSISTENT.tr.md)) | Tamamlandı; Windows VSS dışında hepsi denendi |
 | `0.12.0` | Anahtar yönetimi: AWS ve GCP KMS, HashiCorp Vault, PKCS#11 HSM'ler, anahtar rotasyonu, Shamir ile N'den K'ya bölünmüş kurtarma anahtarı ([KEYS.tr.md](KEYS.tr.md)) | Tamamlandı; Vault, AWS KMS ve PKCS#11 denendi, Google Cloud KMS henüz değil |
 | `0.13.0` | rclone'un ulaştığı depolama hizmetleri için bir rclone arka ucu ([CLI.tr.md](CLI.tr.md) §2.2) | Tamamlandı |
 | `0.14.0` | OpenTelemetry izleri ([DAEMON.tr.md](DAEMON.tr.md) §9) | Tamamlandı; Jaeger 2.11 ile denendi |
@@ -175,4 +175,4 @@ Proje sahibi 2026-12-01'de belgelerin sonraya bıraktığı işlerin bu sırayla
 | 19 | Bayt bayt aynı `apeiron` ikilisi (§9, `0.6.0`) | Linux'ta tamamlandı ([SECURITY.tr.md](../SECURITY.tr.md) §4) |
 | 20 | macOS ve Windows'ta `apeiron mount` ([MOUNT.tr.md](MOUNT.tr.md) §3, ADR-063) | Tamamlandı |
 | 21 | Go, C#, Java/Kotlin, Swift, JavaScript/TypeScript ve Zig SDK'ları ([SDK.tr.md](SDK.tr.md)) | Go ve JavaScript/TypeScript tamamlandı (ADR-064); diğerleri bekliyor |
-| 22 | MySQL, ZFS, LVM ve Kubernetes'i bu bilgisayarın izin verdiği yerde denemek ([CONSISTENT.tr.md](CONSISTENT.tr.md)) | Bekliyor |
+| 22 | MySQL, ZFS, LVM ve Kubernetes'i bu bilgisayarın izin verdiği yerde denemek ([CONSISTENT.tr.md](CONSISTENT.tr.md)) | Tamamlandı, bir sanal makinede; orada çıkan hatalar düzeltildi |
