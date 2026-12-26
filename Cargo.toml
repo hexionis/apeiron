@@ -15,6 +15,14 @@ repository = "https://github.com/efe-clk/apeiron"
 [profile.release]
 strip = "symbols"
 
+# Backtraces keep their lines in this workspace; full debug information made
+# each test program three times as large and slow to link.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # Opening an encrypted repository runs Argon2id with 64 MiB of memory; without
 # optimization that takes seconds in debug builds and tests.
 [profile.dev.package.argon2]
@@ -22,3 +30,16 @@ opt-level = 3
 
 [profile.dev.package.blake2]
 opt-level = 3
+
+# These compile plugins; without optimization that takes most of a test.
+[profile.dev.package.cranelift-codegen]
+opt-level = 1
+
+[profile.dev.package.regalloc2]
+opt-level = 1
+
+[profile.dev.package.wasmparser]
+opt-level = 1
+
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 1
