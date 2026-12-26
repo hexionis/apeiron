@@ -32,7 +32,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -59,6 +59,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::serve::ListenerExt;
 use axum::{Extension, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -88,6 +89,39 @@ const PAGES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// The pages compressed, in the order of [`PAGES`]: they are the same for
+/// everyone and hold no secret. Answers of the API are never compressed, as
+/// their size would then tell about what is in them.
+static GZIPPED: LazyLock<Vec<Bytes>> = LazyLock::new(|| {
+    let gzip = |text: &str| {
+        let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        io::Write::write_all(&mut out, text.as_bytes())?;
+        out.finish()
+    };
+    PAGES
+        .iter()
+        // Writing into memory does not fail; an empty one is sent plain.
+        .map(|(.., text)| Bytes::from(gzip(text).unwrap_or_default()))
+        .collect()
+});
+
+/// Whether the client takes gzip: named in `Accept-Encoding`, and not with
+/// a weight of zero.
+fn takes_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|coding| {
+            let mut parts = coding.split(';').map(str::trim);
+            parts.next().is_some_and(|c| c.eq_ignore_ascii_case("gzip"))
+                && !parts
+                    .filter_map(|p| p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")))
+                    .any(|q| q.trim().parse::<f32>().is_ok_and(|q| q <= 0.0))
+        })
+}
+
 /// The pages load nothing from elsewhere (DESKTOP.md §4).
 const CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self'; \
                    script-src 'self'; frame-ancestors 'none'; base-uri 'none'";
@@ -107,6 +141,9 @@ struct JobEntry {
     owner: Option<String>,
     operation: String,
     job: Box<dyn JsonJob>,
+    /// What the job gave, until it is recorded and sent; a job gives its
+    /// result only once.
+    result: Option<Result<Value, Error>>,
 }
 
 type Jobs = HashMap<u64, JobEntry>;
@@ -114,6 +151,8 @@ type Jobs = HashMap<u64, JobEntry>;
 struct App {
     mode: Mode,
     repo: Mutex<Option<Repository>>,
+    /// Held while a job's end is recorded, which waits for the disk: taken
+    /// only off the server's threads.
     jobs: Mutex<Jobs>,
     next_job: AtomicU64,
     /// Where the last repository opened is remembered.
@@ -325,9 +364,19 @@ async fn page(request: Request) -> Response {
         p if p.starts_with("/s/") => "/",
         p => p,
     };
-    match PAGES.iter().find(|(p, ..)| *p == path) {
-        Some((_, kind, text)) => ([(header::CONTENT_TYPE, *kind)], *text).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+    let Some(index) = PAGES.iter().position(|(p, ..)| *p == path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let (_, kind, text) = PAGES[index];
+    let headers = [
+        (header::CONTENT_TYPE, kind),
+        (header::VARY, "accept-encoding"),
+    ];
+    match GZIPPED.get(index) {
+        Some(small) if !small.is_empty() && takes_gzip(request.headers()) => {
+            (headers, [(header::CONTENT_ENCODING, "gzip")], small.clone()).into_response()
+        }
+        _ => (headers, text).into_response(),
     }
 }
 
@@ -601,42 +650,57 @@ async fn start(
 ) -> Answer {
     let request = body(&bytes)?;
     let who = who(&app, who_)?;
-    if let (Mode::Web(web), Some(who)) = (&app.mode, &who)
-        && let Some(max) = web.limits().max_jobs
-    {
-        let running = lock(&app.jobs)
-            .values_mut()
-            .map(|entry| !entry.job.is_finished())
-            .filter(|running| *running)
-            .count();
-        if running >= max as usize {
-            let e = Error::new(
-                ErrorKind::Locked,
-                format!(
-                    "{running} jobs run, the most this server takes at once; wait for one to end"
-                ),
-            );
-            web.audit.record(
-                &who.actor(),
-                &format!("start:{operation}"),
-                request,
-                &outcome(Err(&e)),
-            )?;
-            return Err(e.into());
-        }
-    }
+    let (app_, who_, operation_, request_) =
+        (app.clone(), who.clone(), operation.clone(), request.clone());
+    blocking(move || room_for_job(&app_, who_.as_ref(), &operation_, request_)).await?;
     let owner = who.as_ref().map(|w| w.user.name.clone());
     let job = checked(&app, who, true, operation.clone(), request, json::start).await?;
     let id = app.next_job.fetch_add(1, Ordering::Relaxed);
-    lock(&app.jobs).insert(
-        id,
-        JobEntry {
-            owner,
-            operation,
-            job,
-        },
-    );
+    let entry = JobEntry {
+        owner,
+        operation,
+        job,
+        result: None,
+    };
+    blocking(move || {
+        lock(&app.jobs).insert(id, entry);
+        Ok(())
+    })
+    .await?;
     Ok(axum::Json(json!({ "job": id })))
+}
+
+/// Fails, and records it, when as many jobs run as this server takes.
+fn room_for_job(
+    app: &App,
+    who: Option<&Who>,
+    operation: &str,
+    request: Value,
+) -> Result<(), Error> {
+    let (Mode::Web(web), Some(who)) = (&app.mode, who) else {
+        return Ok(());
+    };
+    let Some(max) = web.limits().max_jobs else {
+        return Ok(());
+    };
+    let running = lock(&app.jobs)
+        .values_mut()
+        .filter_map(|entry| (entry.result.is_none() && !entry.job.is_finished()).then_some(()))
+        .count();
+    if running < max as usize {
+        return Ok(());
+    }
+    let e = Error::new(
+        ErrorKind::Locked,
+        format!("{running} jobs run, the most this server takes at once; wait for one to end"),
+    );
+    web.audit.record(
+        &who.actor(),
+        &format!("start:{operation}"),
+        request,
+        &outcome(Err(&e)),
+    )?;
+    Err(e)
 }
 
 /// A job of the user, or of anyone in local mode.
@@ -653,36 +717,36 @@ async fn job(
     who_: Option<Extension<Who>>,
 ) -> Answer {
     let who = who(&app, who_)?;
-    let mut jobs = lock(&app.jobs);
-    let entry = own_job(&mut jobs, id, who.as_ref())?;
-    let progress = entry.job.progress();
-    let answer = match entry.job.wait(Some(Duration::ZERO)) {
-        None => json!({"progress": progress, "done": false}),
-        Some(result) => {
-            if let (Mode::Web(web), Some(who)) = (&app.mode, &who) {
-                // An unrecorded result stays with the job, to be fetched again.
-                let recorded = web.audit.record(
-                    &who.actor(),
-                    &format!("done:{}", entry.operation),
-                    json!({ "job": id }),
-                    &outcome(result.as_ref().map(|_| ())),
-                );
-                if let Err(e) = recorded {
-                    return Err(e.into());
-                }
-            }
-            if let (Mode::Web(web), "backup", Ok(_)) =
-                (&app.mode, entry.operation.as_str(), &result)
-            {
-                web.replicate_now();
-            }
-            jobs.remove(&id);
-            match result {
-                Ok(result) => json!({"progress": progress, "done": true, "result": result}),
-                Err(e) => json!({"progress": progress, "done": true, "error": e}),
-            }
+    let answer = blocking(move || {
+        let mut jobs = lock(&app.jobs);
+        let entry = own_job(&mut jobs, id, who.as_ref())?;
+        let progress = entry.job.progress();
+        if entry.result.is_none() {
+            entry.result = entry.job.wait(Some(Duration::ZERO));
         }
-    };
+        let Some(result) = &entry.result else {
+            return Ok(json!({"progress": progress, "done": false}));
+        };
+        if let (Mode::Web(web), Some(who)) = (&app.mode, &who) {
+            // An unrecorded result stays with the job, to be fetched again.
+            web.audit.record(
+                &who.actor(),
+                &format!("done:{}", entry.operation),
+                json!({ "job": id }),
+                &outcome(result.as_ref().map(|_| ())),
+            )?;
+        }
+        if let (Mode::Web(web), "backup", Ok(_)) = (&app.mode, entry.operation.as_str(), result) {
+            web.replicate_now();
+        }
+        let answer = match result {
+            Ok(result) => json!({"progress": progress, "done": true, "result": result}),
+            Err(e) => json!({"progress": progress, "done": true, "error": e}),
+        };
+        jobs.remove(&id);
+        Ok(answer)
+    })
+    .await?;
     Ok(axum::Json(answer))
 }
 
@@ -692,13 +756,17 @@ async fn cancel(
     who_: Option<Extension<Who>>,
 ) -> Answer {
     let who = who(&app, who_)?;
-    let mut jobs = lock(&app.jobs);
-    let entry = own_job(&mut jobs, id, who.as_ref())?;
-    if let (Mode::Web(web), Some(who)) = (&app.mode, &who) {
-        web.audit
-            .record(&who.actor(), "cancel", json!({ "job": id }), "ok")?;
-    }
-    entry.job.cancel();
+    blocking(move || {
+        let mut jobs = lock(&app.jobs);
+        let entry = own_job(&mut jobs, id, who.as_ref())?;
+        if let (Mode::Web(web), Some(who)) = (&app.mode, &who) {
+            web.audit
+                .record(&who.actor(), "cancel", json!({ "job": id }), "ok")?;
+        }
+        entry.job.cancel();
+        Ok(())
+    })
+    .await?;
     Ok(axum::Json(json!({})))
 }
 
@@ -863,7 +931,17 @@ async fn logout(State(app): State<Arc<App>>, request: Request) -> Response {
         Mode::Local { .. } => axum::Json(json!({})).into_response(),
         Mode::Web(web) => {
             let who = request.extensions().get::<Who>().cloned();
-            web.logout(request.headers(), who.as_ref()).await
+            let headers = request.headers().clone();
+            let app = app.clone();
+            let ended = blocking(move || match &app.mode {
+                Mode::Web(web) => web.end_session(&headers, who.as_ref()),
+                Mode::Local { .. } => Ok(None),
+            })
+            .await;
+            match ended {
+                Ok(session) => web.signed_out(session).await,
+                Err(e) => Failure::from(e).into_response(),
+            }
         }
     }
 }
@@ -1309,6 +1387,22 @@ async fn oidc_start(
     }
 }
 
+/// An answer of the web interface that needs files, made off the server's
+/// threads; there is none in local mode.
+async fn from_web(
+    app: Arc<App>,
+    f: impl FnOnce(&WebState) -> Response + Send + 'static,
+) -> Response {
+    let made = blocking(move || {
+        Ok(match &app.mode {
+            Mode::Web(web) => f(web),
+            Mode::Local { .. } => StatusCode::NOT_FOUND.into_response(),
+        })
+    });
+    made.await
+        .unwrap_or_else(|e| Failure::from(e).into_response())
+}
+
 /// Where the identity provider sends the browser back.
 async fn oidc_callback(
     State(app): State<Arc<App>>,
@@ -1317,10 +1411,11 @@ async fn oidc_callback(
     headers: axum::http::HeaderMap,
 ) -> Response {
     let from = from.map(|c| c.0.0.to_string());
-    match &app.mode {
-        Mode::Web(web) => web.oidc_callback(&headers, &query, from).await,
-        Mode::Local { .. } => StatusCode::NOT_FOUND.into_response(),
-    }
+    let signed = match &app.mode {
+        Mode::Web(web) => web.oidc_callback(&headers, &query).await,
+        Mode::Local { .. } => return StatusCode::NOT_FOUND.into_response(),
+    };
+    from_web(app, move |web| web.oidc_signed_in(signed, from)).await
 }
 
 /// Sends the browser to the SAML identity provider (IDENTITY.md §6).
@@ -1329,10 +1424,7 @@ async fn saml_start(
     from: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
     let from = from.map(|c| c.0.0.to_string());
-    match &app.mode {
-        Mode::Web(web) => web.saml_start(from),
-        Mode::Local { .. } => StatusCode::NOT_FOUND.into_response(),
-    }
+    from_web(app, move |web| web.saml_start(from)).await
 }
 
 /// Where the SAML provider sends logout requests and answers.
@@ -1342,10 +1434,10 @@ async fn saml_slo(
     axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> Response {
     let from = from.map(|c| c.0.0.to_string());
-    match &app.mode {
-        Mode::Web(web) => web.saml_slo(query.as_deref().unwrap_or(""), from),
-        Mode::Local { .. } => StatusCode::NOT_FOUND.into_response(),
-    }
+    from_web(app, move |web| {
+        web.saml_slo(query.as_deref().unwrap_or(""), from)
+    })
+    .await
 }
 
 /// Where the SAML provider posts its response.
@@ -1359,10 +1451,7 @@ async fn saml_acs(
     let form: Vec<(String, String)> = url::form_urlencoded::parse(&bytes)
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
-    match &app.mode {
-        Mode::Web(web) => web.saml_acs(&headers, form, from),
-        Mode::Local { .. } => StatusCode::NOT_FOUND.into_response(),
-    }
+    from_web(app, move |web| web.saml_acs(&headers, form, from)).await
 }
 
 /// This server's SAML metadata, for the identity provider.
@@ -1580,6 +1669,11 @@ impl Running {
                     }
                     match tls {
                         None => {
+                            // Answers are small and written whole: waiting
+                            // for more to send only delays them.
+                            let listener = listener.tap_io(|tcp| {
+                                let _ = tcp.set_nodelay(true);
+                            });
                             let serve = axum::serve(
                                 listener,
                                 router.into_make_service_with_connect_info::<SocketAddr>(),
@@ -1642,6 +1736,7 @@ async fn serve_tls(
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
+        let _ = tcp.set_nodelay(true);
         let acceptor = acceptor.clone();
         let service = hyper_util::service::TowerToHyperService::new(
             router.clone().layer(Extension(ConnectInfo(address))),

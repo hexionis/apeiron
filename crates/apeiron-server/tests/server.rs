@@ -364,3 +364,50 @@ fn the_background_service_jobs_are_shown_and_saved() {
     assert_eq!(broken["text"], "[job.check\n");
     assert!(broken["error"].as_str().unwrap().contains("jobs.toml"));
 }
+
+#[test]
+fn pages_are_compressed_for_those_who_take_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, client) = start(dir.path());
+    let get = |path: &str, accept: &str| {
+        let mut stream = TcpStream::connect(&client.host).unwrap();
+        let head = format!(
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
+             Connection: close\r\n{accept}\r\n",
+            client.host, client.token
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let headers = String::from_utf8_lossy(&raw[..end]).to_lowercase();
+        (headers, raw[end + 4..].to_vec())
+    };
+    for path in ["/", "/app.js", "/i18n.js", "/style.css"] {
+        let (headers, plain) = get(path, "");
+        assert!(!headers.contains("content-encoding"), "{headers}");
+        assert!(headers.contains("vary: accept-encoding"), "{headers}");
+        for refused in ["identity", "br, gzip;q=0", "gzip; q=0.0"] {
+            let (headers, body) = get(path, &format!("Accept-Encoding: {refused}\r\n"));
+            assert!(!headers.contains("content-encoding"), "{refused} {headers}");
+            assert_eq!(body, plain);
+        }
+        for taken in ["gzip", "br;q=1.0, GZIP;q=0.5"] {
+            let (headers, small) = get(path, &format!("Accept-Encoding: {taken}\r\n"));
+            assert!(headers.contains("content-encoding: gzip"), "{headers}");
+            assert!(headers.contains("vary: accept-encoding"), "{headers}");
+            assert!(headers.contains("cache-control: no-store"), "{headers}");
+            assert!(headers.contains("content-security-policy: "), "{headers}");
+            assert!(small.len() < plain.len());
+            let mut text = Vec::new();
+            flate2::read::GzDecoder::new(&small[..])
+                .read_to_end(&mut text)
+                .unwrap();
+            assert_eq!(text, plain);
+        }
+    }
+    // The size of a compressed answer could tell about a secret in it.
+    let (headers, body) = get("/api/state", "Accept-Encoding: gzip\r\n");
+    assert!(!headers.contains("content-encoding"), "{headers}");
+    assert!(body.starts_with(b"{"));
+}

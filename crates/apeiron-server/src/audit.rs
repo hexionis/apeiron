@@ -2,8 +2,9 @@
 //! the hash of the line before it.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use apeiron::{Error, ErrorKind};
 use serde::{Deserialize, Serialize};
@@ -52,7 +53,7 @@ pub struct Actor {
     pub from: Option<String>,
 }
 
-fn hash(line: &[u8]) -> String {
+pub(crate) fn hash(line: &[u8]) -> String {
     Sha256::digest(line)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -283,16 +284,6 @@ impl Audit {
         &self.file
     }
 
-    /// The parts the log went on from and `audit.log`, oldest first; only
-    /// those that exist.
-    pub(crate) fn files(&self) -> Result<Vec<PathBuf>, Error> {
-        let mut files = self.parts()?;
-        if self.file.exists() {
-            files.push(self.file.clone());
-        }
-        Ok(files)
-    }
-
     /// Appends an event and flushes it to disk.
     pub fn record(
         &self,
@@ -362,53 +353,150 @@ impl Audit {
         Ok(())
     }
 
-    /// The lines of every part and of `audit.log`, oldest first, each with
-    /// its file and line number; read while no event is being written.
-    fn lines(&self) -> Result<Vec<(PathBuf, usize, Vec<u8>)>, Error> {
+    /// The parts of the log and `audit.log`, oldest first, opened as they
+    /// are now. The lock is held only here: an opened file stays the same
+    /// one when it is renamed to a part, and nothing past the lengths noted
+    /// is read, so events may be written while the log is read.
+    pub(crate) fn open(&self) -> Result<Vec<Opened>, Error> {
         let _lock = match self.file.parent() {
             Some(dir) if !dir.as_os_str().is_empty() && !dir.exists() => return Ok(Vec::new()),
             _ => self.lock(false)?,
         };
-        let mut files = self.parts()?;
-        files.push(self.file.clone());
-        let mut lines = Vec::new();
-        for path in files {
-            let data = match fs::read(&path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+        let mut paths = self.parts()?;
+        paths.push(self.file.clone());
+        let mut files = Vec::with_capacity(paths.len());
+        for path in paths {
+            let opened = File::open(&path).and_then(|file| Ok((file.metadata()?, file)));
+            match opened {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(io_error(&path, e)),
-                Ok(data) => data,
-            };
-            for (i, line) in data
-                .split(|b| *b == b'\n')
-                .filter(|l| !l.is_empty())
-                .enumerate()
-            {
-                lines.push((path.clone(), i + 1, line.to_vec()));
+                Ok((metadata, file)) => files.push(Opened {
+                    rotated: path != self.file,
+                    len: metadata.len(),
+                    modified: metadata.modified().ok(),
+                    path,
+                    file,
+                }),
             }
         }
-        Ok(lines)
+        Ok(files)
     }
 
     /// The newest `limit` events, of `user` only if given, oldest first.
     pub fn read(&self, limit: usize, user: Option<&str>) -> Result<Vec<Event>, Error> {
-        let mut events: Vec<Event> = self
-            .lines()?
-            .iter()
-            .filter_map(|(_, _, l)| serde_json::from_slice::<Event>(l).ok())
-            .filter(|e| user.is_none_or(|u| e.user.as_deref() == Some(u)))
-            .collect();
-        let skip = events.len().saturating_sub(limit);
-        events.drain(..skip);
-        Ok(events)
+        newest(self.open()?, limit, user)
     }
 
     /// Checks the chain of the whole log, across its parts (AUDIT.md §3).
     pub fn verify(&self) -> Result<Verified, Error> {
-        let mut prev = START.to_owned();
-        let mut next = None;
-        let mut first = 1;
-        let mut count = 0;
-        for (path, n, line) in &self.lines()? {
+        check(self.open()?)
+    }
+}
+
+/// A file of the log as it was when opened.
+pub(crate) struct Opened {
+    /// Its name then; `audit.log` may be a part by now.
+    pub(crate) path: PathBuf,
+    pub(crate) file: File,
+    /// What was written then; more may follow.
+    pub(crate) len: u64,
+    pub(crate) modified: Option<SystemTime>,
+    /// Whether it was a part already, which is never written again.
+    pub(crate) rotated: bool,
+}
+
+/// Gives the lines of `files` to `each`, newest first, until it returns
+/// `false`; empty lines are left out.
+pub(crate) fn newest_lines(
+    files: &mut [Opened],
+    mut each: impl FnMut(&[u8]) -> bool,
+) -> Result<(), Error> {
+    for opened in files.iter_mut().rev() {
+        let go_on = lines_back(&mut opened.file, opened.len, &mut each)
+            .map_err(|e| io_error(&opened.path, e))?;
+        if !go_on {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The first `len` bytes of `file` as lines, last first, read from the end
+/// in steps; whether `each` wants more.
+fn lines_back(file: &mut File, len: u64, each: &mut impl FnMut(&[u8]) -> bool) -> io::Result<bool> {
+    let mut start = len;
+    let mut step = 64 * 1024;
+    // What was read of a line whose start was not reached yet.
+    let mut rest = Vec::new();
+    while start > 0 {
+        let from = start.saturating_sub(step);
+        file.seek(SeekFrom::Start(from))?;
+        let mut chunk = vec![0; (start - from) as usize];
+        file.read_exact(&mut chunk)?;
+        start = from;
+        let first = match chunk.iter().position(|b| *b == b'\n') {
+            _ if from == 0 => 0,
+            Some(i) => i + 1,
+            None => {
+                // A line longer than a step: read more at once.
+                step *= 2;
+                chunk.append(&mut rest);
+                rest = chunk;
+                continue;
+            }
+        };
+        chunk.append(&mut rest);
+        for line in chunk[first..].rsplit(|b| *b == b'\n') {
+            if !line.is_empty() && !each(line) {
+                return Ok(false);
+            }
+        }
+        chunk.truncate(first);
+        rest = chunk;
+    }
+    Ok(true)
+}
+
+fn newest(mut files: Vec<Opened>, limit: usize, user: Option<&str>) -> Result<Vec<Event>, Error> {
+    let mut events = Vec::new();
+    if limit == 0 {
+        return Ok(events);
+    }
+    newest_lines(&mut files, |line| {
+        if let Ok(event) = serde_json::from_slice::<Event>(line)
+            && user.is_none_or(|u| event.user.as_deref() == Some(u))
+        {
+            events.push(event);
+        }
+        events.len() < limit
+    })?;
+    events.reverse();
+    Ok(events)
+}
+
+fn check(files: Vec<Opened>) -> Result<Verified, Error> {
+    let mut prev = START.to_owned();
+    let mut next = None;
+    let mut first = 1;
+    let mut count = 0;
+    let mut line = Vec::new();
+    for opened in files {
+        let path = opened.path;
+        let mut reader = BufReader::new(opened.file.take(opened.len));
+        let mut n = 0;
+        loop {
+            line.clear();
+            let read = reader
+                .read_until(b'\n', &mut line)
+                .map_err(|e| io_error(&path, e))?;
+            if read == 0 {
+                break;
+            }
+            let line = line.strip_suffix(b"\n").unwrap_or(&line);
+            if line.is_empty() {
+                continue;
+            }
+            n += 1;
             let broken = |why: &str| {
                 Error::new(
                     ErrorKind::Corrupt,
@@ -437,12 +525,12 @@ impl Audit {
             next = Some(event.seq + 1);
             count += 1;
         }
-        Ok(Verified {
-            events: count,
-            first,
-            last: prev,
-        })
     }
+    Ok(Verified {
+        events: count,
+        first,
+        last: prev,
+    })
 }
 
 /// Whether `file` is not empty and does not end with a newline.
@@ -485,7 +573,61 @@ fn last_line(file: &mut File) -> io::Result<Option<Vec<u8>>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Actor, Audit, Syslog};
+    use super::{Actor, Audit, Syslog, check, lines_back, newest};
+
+    #[test]
+    fn a_log_opened_before_a_rotation_reads_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = Audit::new(dir.path().join("audit.log")).rotating_at(1000);
+        let record = |n: u64| {
+            for i in 0..n {
+                audit
+                    .record(&Actor::default(), "e", serde_json::json!({ "i": i }), "ok")
+                    .unwrap();
+            }
+        };
+        record(12);
+        let last = audit.verify().unwrap().last;
+        // Opened twice, then the log goes on into new parts: nothing waits
+        // for the readers, and they see neither more nor less than before.
+        let (reading, checking) = (audit.open().unwrap(), audit.open().unwrap());
+        assert!(reading.len() > 1);
+        record(12);
+        assert!(audit.open().unwrap().len() > reading.len());
+        let seqs = |events: Vec<super::Event>| events.iter().map(|e| e.seq).collect::<Vec<_>>();
+        assert_eq!(
+            seqs(newest(reading, 100, None).unwrap()),
+            (1..=12).collect::<Vec<_>>()
+        );
+        let verified = check(checking).unwrap();
+        assert_eq!((verified.events, verified.last), (12, last));
+        // Across parts, only as many as asked for.
+        assert_eq!(
+            seqs(audit.read(9, None).unwrap()),
+            (16..=24).collect::<Vec<_>>()
+        );
+        assert!(audit.read(0, None).unwrap().is_empty());
+        assert_eq!(audit.verify().unwrap().events, 24);
+    }
+
+    #[test]
+    fn lines_longer_than_a_step_are_read_from_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lines");
+        let lines = ["a".to_owned(), "b".repeat(300_000), "c".repeat(65_535)];
+        std::fs::write(&path, format!("{}\n\nd", lines.join("\n"))).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let mut read = Vec::new();
+        let mut each = |line: &[u8]| {
+            read.push(String::from_utf8(line.to_vec()).unwrap());
+            true
+        };
+        assert!(lines_back(&mut file, len, &mut each).unwrap());
+        read.reverse();
+        assert_eq!(read[..3], lines);
+        assert_eq!(read[3], "d");
+    }
 
     #[test]
     fn events_are_copied_to_syslog() {

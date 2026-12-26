@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::audit::{Actor, Audit};
-use crate::oidc::{Oidc, OidcConfig};
+use crate::oidc::{Oidc, OidcConfig, SignedIn};
 use crate::replicate::Replicator;
 use crate::shares::{LinkOptions, Share, Shares, gone};
 use crate::totp;
@@ -419,7 +419,7 @@ fn folder_size(dir: &Path) -> io::Result<u64> {
     Ok(total)
 }
 
-struct Session {
+pub(crate) struct Session {
     user: String,
     /// The user's password hash and identity at sign-in; a change to
     /// either ends the session.
@@ -436,6 +436,23 @@ struct Session {
 struct Attempts {
     wrong: u32,
     paused_until: Option<Instant>,
+}
+
+impl Attempts {
+    fn paused(&self) -> bool {
+        self.paused_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Counts a wrong password or code. Done before it is recorded, as a
+    /// client that leaves meanwhile ends the request there.
+    fn count_wrong(&mut self) {
+        self.wrong += 1;
+        if self.wrong >= TRIES {
+            self.wrong = 0;
+            self.paused_until = Some(Instant::now() + PAUSE);
+        }
+    }
 }
 
 /// What a session of `user` stays valid with.
@@ -509,6 +526,7 @@ pub(crate) struct WebState {
     limits: Mutex<Limits>,
     /// The tenants being served, for an operator tenant (TENANTS.md §4.1).
     registry: std::sync::OnceLock<std::sync::Weak<crate::operator::Registry>>,
+    pub(crate) git_served: crate::git::Served,
 }
 
 /// The cookie a link's password gave, if any.
@@ -591,6 +609,19 @@ impl WebState {
         if let Some(r) = &self.replicator {
             r.nudge();
         }
+    }
+
+    /// Records an event off the server's threads, which must not wait for
+    /// the disk; the caller answers only once it is written.
+    async fn record(
+        &self,
+        actor: Actor,
+        event: &'static str,
+        detail: Value,
+        outcome: &str,
+    ) -> Result<(), Error> {
+        let (audit, outcome) = (self.audit.clone(), outcome.to_owned());
+        blocking(move || audit.record(&actor, event, detail, &outcome)).await
     }
 
     /// The users file.
@@ -686,18 +717,16 @@ impl WebState {
         let name = r.name.clone();
         // Only a sign-in that worked names the user; a failed one keeps the
         // name given in `detail` (AUDIT.md §2).
-        let record = |user: Option<&str>, outcome: &str| {
+        let record = |user: Option<&str>, outcome: &'static str| {
             let actor = Actor {
                 user: user.map(str::to_owned),
                 from: from.clone(),
             };
-            self.audit
-                .record(&actor, "sign_in", json!({ "name": name }), outcome)
+            self.record(actor, "sign_in", json!({ "name": name }), outcome)
         };
         let mut attempts = self.attempts.lock().await;
-        let now = Instant::now();
-        if attempts.paused_until.is_some_and(|until| now < until) {
-            record(None, "locked")?;
+        if attempts.paused() {
+            record(None, "locked").await?;
             return Err(Failure(
                 StatusCode::TOO_MANY_REQUESTS,
                 json!({"code": 7, "kind": "locked", "message": "too many wrong passwords; try again in a minute"}),
@@ -719,23 +748,16 @@ impl WebState {
             })
         })
         .await?;
-        let mut wrong = |message: &str| -> Result<Response, Failure> {
-            attempts.wrong += 1;
-            if attempts.wrong >= TRIES {
-                attempts.wrong = 0;
-                attempts.paused_until = Some(Instant::now() + PAUSE);
-            }
-            Err(Error::new(ErrorKind::Key, message).into())
-        };
         let Some(user) = user else {
-            record(None, "key")?;
-            return wrong("wrong name or password");
+            attempts.count_wrong();
+            record(None, "key").await?;
+            return Err(Error::new(ErrorKind::Key, "wrong name or password").into());
         };
         // The second step (IDENTITY.md §4): the right password alone only
         // asks for the code.
         if let Some(secret) = &user.totp {
             let Some(code) = code.filter(|c| !c.trim().is_empty()) else {
-                record(None, "code_needed")?;
+                record(None, "code_needed").await?;
                 return Err(Failure(
                     StatusCode::UNAUTHORIZED,
                     json!({"code": 12, "kind": "key", "second_factor": true,
@@ -744,20 +766,24 @@ impl WebState {
             };
             let now = jiff::Timestamp::now().as_second().max(0) as u64;
             let step = totp::check(secret, &code, now);
-            let mut used = lock(&self.used_codes);
-            let last = used.get(&user.name).copied();
-            match step {
-                Some(step) if last.is_none_or(|l| step > l) => {
-                    used.insert(user.name.clone(), step);
+            let right = {
+                let mut used = lock(&self.used_codes);
+                let last = used.get(&user.name).copied();
+                match step {
+                    Some(step) if last.is_none_or(|l| step > l) => {
+                        used.insert(user.name.clone(), step);
+                        true
+                    }
+                    _ => false,
                 }
-                _ => {
-                    drop(used);
-                    record(None, "key")?;
-                    return wrong("wrong code");
-                }
+            };
+            if !right {
+                attempts.count_wrong();
+                record(None, "key").await?;
+                return Err(Error::new(ErrorKind::Key, "wrong code").into());
             }
         }
-        record(Some(&user.name), "ok")?;
+        record(Some(&user.name), "ok").await?;
         *attempts = Attempts::default();
         Ok(with_cookie(
             json!({}),
@@ -789,24 +815,17 @@ impl WebState {
         else {
             return Ok(None);
         };
-        let record = |outcome: &str| {
+        let record = |outcome: &'static str| {
             let actor = Actor {
                 user: None,
                 from: from.clone(),
             };
-            self.audit.record(
-                &actor,
-                "sign_in",
-                json!({ "name": name, "via": "git" }),
-                outcome,
-            )
+            let detail = json!({ "name": name, "via": "git" });
+            self.record(actor, "sign_in", detail, outcome)
         };
         let mut attempts = self.attempts.lock().await;
-        if attempts
-            .paused_until
-            .is_some_and(|until| Instant::now() < until)
-        {
-            record("locked")?;
+        if attempts.paused() {
+            record("locked").await?;
             return Err(Failure(
                 StatusCode::TOO_MANY_REQUESTS,
                 json!({"code": 7, "kind": "locked", "message": "too many wrong passwords; try again in a minute"}),
@@ -831,7 +850,7 @@ impl WebState {
                 Ok(Some(user))
             }
             Some(_) => {
-                record("code_needed")?;
+                record("code_needed").await?;
                 Err(Failure(
                     StatusCode::FORBIDDEN,
                     json!({"code": 12, "kind": "key",
@@ -839,12 +858,8 @@ impl WebState {
                 ))
             }
             None => {
-                record("key")?;
-                attempts.wrong += 1;
-                if attempts.wrong >= TRIES {
-                    attempts.wrong = 0;
-                    attempts.paused_until = Some(Instant::now() + PAUSE);
-                }
+                attempts.count_wrong();
+                record("key").await?;
                 Ok(None)
             }
         }
@@ -868,27 +883,24 @@ impl WebState {
             serde_json::from_value(body(&bytes)?).map_err(|e| invalid(e.to_string()))?;
         let share = self.shared(repo, secret);
         let id = share.as_ref().ok().map(|s| s.id.clone());
-        let record = |outcome: &str| {
-            self.audit
-                .record(actor, "shared:unlock", json!({ "id": id }), outcome)
+        let record = |outcome: &'static str| {
+            let detail = json!({ "id": id });
+            self.record(actor.clone(), "shared:unlock", detail, outcome)
         };
         let share = match share {
             Ok(share) if share.protected => share,
             Ok(_) => {
-                record("invalid_input")?;
+                record("invalid_input").await?;
                 return Err(invalid("this link has no password").into());
             }
             Err(e) => {
-                record("not_found")?;
+                record("not_found").await?;
                 return Err(e.into());
             }
         };
         let mut attempts = self.share_attempts.lock().await;
-        if attempts
-            .paused_until
-            .is_some_and(|until| Instant::now() < until)
-        {
-            record("locked")?;
+        if attempts.paused() {
+            record("locked").await?;
             return Err(Failure(
                 StatusCode::TOO_MANY_REQUESTS,
                 json!({"code": 7, "kind": "locked", "message": "too many wrong passwords; try again in a minute"}),
@@ -896,15 +908,11 @@ impl WebState {
         }
         let checked = share.clone();
         if !blocking(move || Ok(checked.verify(&r.password))).await? {
-            record("key")?;
-            attempts.wrong += 1;
-            if attempts.wrong >= TRIES {
-                attempts.wrong = 0;
-                attempts.paused_until = Some(Instant::now() + PAUSE);
-            }
+            attempts.count_wrong();
+            record("key").await?;
             return Err(Error::new(ErrorKind::Key, "wrong password").into());
         }
-        record("ok")?;
+        record("ok").await?;
         *attempts = Attempts::default();
         let token = share.unlock_token(secret);
         Ok(with_cookie(
@@ -961,7 +969,7 @@ impl WebState {
                 // failed sign-in (AUDIT.md §1).
                 let actor = Actor { user: None, from };
                 let detail = json!({"via": "oidc", "error": e.message});
-                if let Err(e) = self.audit.record(&actor, "sign_in", detail, &kind_name(&e)) {
+                if let Err(e) = self.record(actor, "sign_in", detail, &kind_name(&e)).await {
                     return Failure::from(e).into_response();
                 }
                 redirect(&format!("/#oidc_error={}", kind_name(&e)), &[])
@@ -969,51 +977,49 @@ impl WebState {
         }
     }
 
-    /// Where the identity provider sends the browser back: checks the sign-in,
-    /// starts a session and goes to the pages (IDENTITY.md §3).
+    /// Where the identity provider sends the browser back: checks the
+    /// sign-in with it (IDENTITY.md §3).
     pub(crate) async fn oidc_callback(
         &self,
         headers: &HeaderMap,
         query: &HashMap<String, String>,
+    ) -> Result<(OidcConfig, SignedIn), Error> {
+        let config = self.oidc_config().ok_or_else(no_provider)?;
+        if let Some(error) = query.get("error") {
+            return Err(Error::new(
+                ErrorKind::Key,
+                format!("the identity provider said {error}"),
+            ));
+        }
+        let state = query.get("state").map(String::as_str).unwrap_or("");
+        // The state must come back to the browser that started the sign-in.
+        if state.is_empty() || named_cookie(headers, OIDC_COOKIE) != Some(state) {
+            return Err(Error::new(
+                ErrorKind::Key,
+                "this sign-in was started in another browser",
+            ));
+        }
+        let code = query.get("code").map(String::as_str).unwrap_or("");
+        let signed = self.oidc.finish(&config, code, state).await?;
+        Ok((config, signed))
+    }
+
+    /// After [`WebState::oidc_callback`]: finds the user, starts a session
+    /// and goes to the pages. Writes files.
+    pub(crate) fn oidc_signed_in(
+        &self,
+        signed: Result<(OidcConfig, SignedIn), Error>,
         from: Option<String>,
     ) -> Response {
         let clear =
             format!("{OIDC_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/api/oidc; Max-Age=0");
-        let result = async {
-            let config = self.oidc_config().ok_or_else(|| (None, no_provider()))?;
-            if let Some(error) = query.get("error") {
-                return Err((
-                    None,
-                    Error::new(
-                        ErrorKind::Key,
-                        format!("the identity provider said {error}"),
-                    ),
-                ));
-            }
-            let state = query.get("state").map(String::as_str).unwrap_or("");
-            // The state must come back to the browser that started the sign-in.
-            if state.is_empty() || named_cookie(headers, OIDC_COOKIE) != Some(state) {
-                return Err((
-                    None,
-                    Error::new(
-                        ErrorKind::Key,
-                        "this sign-in was started in another browser",
-                    ),
-                ));
-            }
-            let code = query.get("code").map(String::as_str).unwrap_or("");
-            let signed = self
-                .oidc
-                .finish(&config, code, state)
-                .await
-                .map_err(|e| (None, e))?;
+        let result = signed.map_err(|e| (None, e)).and_then(|(config, signed)| {
             let value = signed.value;
             let user = self
                 .provider_user(&config.groups, &value, &signed.groups, from.clone())
                 .map_err(|e| (Some(value.clone()), e))?;
             Ok((value, user, signed.id_token))
-        }
-        .await;
+        });
         let actor = |user: Option<&str>| Actor {
             user: user.map(str::to_owned),
             from: from.clone(),
@@ -1190,17 +1196,25 @@ impl WebState {
         redirect(&asked.answer, &[])
     }
 
-    /// Ends the session; after a sign-in through the identity provider the
-    /// reply also says where to sign out there (IDENTITY.md §4).
-    pub(crate) async fn logout(&self, headers: &HeaderMap, who: Option<&Who>) -> Response {
-        if let Some(who) = who
-            && let Err(e) = self
-                .audit
-                .record(&who.actor(), "sign_out", Value::Null, "ok")
-        {
-            return Failure::from(e).into_response();
+    /// Records a sign-out and ends the session, which is returned. In one
+    /// step off the server's threads: were the client to leave between the
+    /// two, a session said to be over would live on.
+    pub(crate) fn end_session(
+        &self,
+        headers: &HeaderMap,
+        who: Option<&Who>,
+    ) -> Result<Option<Session>, Error> {
+        if let Some(who) = who {
+            self.audit
+                .record(&who.actor(), "sign_out", Value::Null, "ok")?;
         }
-        let session = cookie_value(headers).and_then(|id| lock(&self.sessions).remove(id));
+        Ok(cookie_value(headers).and_then(|id| lock(&self.sessions).remove(id)))
+    }
+
+    /// The answer to a sign-out that ended `session`; after a sign-in
+    /// through the identity provider it also says where to sign out there
+    /// (IDENTITY.md §4).
+    pub(crate) async fn signed_out(&self, session: Option<Session>) -> Response {
         let (id_token, subject) = session.map_or((None, None), |s| (s.id_token, s.saml));
         let mut reply = json!({});
         if let (Some(token), Some(config)) = (id_token, self.oidc_config()) {
@@ -1905,6 +1919,7 @@ pub(crate) fn site(site: Site) -> Result<Arc<App>, Error> {
             standby: site.standby,
             limits: Mutex::new(site.limits),
             registry: std::sync::OnceLock::new(),
+            git_served: crate::git::Served::default(),
         })),
         repo: Mutex::new(Some(site.repo)),
         jobs: Mutex::new(HashMap::new()),
@@ -1932,19 +1947,21 @@ pub struct Web {
 /// when it is dropped.
 struct Scheduler {
     stop: Arc<std::sync::atomic::AtomicBool>,
+    waker: apeiron_daemon::Waker,
 }
 
 impl Scheduler {
     /// Takes the daemon lock of `paths`, so no second service runs the same
     /// jobs, and starts running them.
     fn start(paths: apeiron_daemon::Paths) -> Result<Self, Error> {
-        let daemon = apeiron_daemon::Daemon::start(paths).map_err(|e| {
+        let mut daemon = apeiron_daemon::Daemon::start(paths).map_err(|e| {
             let kind = match e {
                 apeiron_daemon::Error::Locked(_) => ErrorKind::Locked,
                 _ => ErrorKind::Io,
             };
             Error::new(kind, format!("scheduled jobs: {e}"))
         })?;
+        let waker = daemon.waker();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
         std::thread::Builder::new()
@@ -1966,13 +1983,14 @@ impl Scheduler {
                 }
             })
             .map_err(|e| Error::new(ErrorKind::Io, e.to_string()))?;
-        Ok(Scheduler { stop })
+        Ok(Scheduler { stop, waker })
     }
 }
 
 impl Drop for Scheduler {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.waker.wake();
     }
 }
 

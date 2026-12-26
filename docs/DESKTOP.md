@@ -80,6 +80,7 @@ An error is the error value of API.md §8.6 with status 400 for `invalid_input`,
 | The pages load nothing from the internet | They work offline and leak nothing |
 | The password is sent once to open the repository and kept only inside the API's handle | It is never stored by the interface |
 | Every answer has a `Content-Security-Policy` that allows only the program's own files, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` | Pages run nothing from elsewhere, are not kept in caches, and an address does not leave with a request |
+| The pages are sent compressed (gzip) to a browser that takes it; answers of the API never are | The pages are the same for everyone; the size of a compressed answer could tell about a secret in it |
 
 ## 5. Not part of this work item
 

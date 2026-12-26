@@ -906,6 +906,38 @@ fn every_request_is_recorded() {
 }
 
 #[test]
+fn a_result_that_cannot_be_recorded_stays_with_its_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, mut root, home) = start(dir.path());
+    root.sign_in();
+    let started = root.post(
+        "/api/start/backup",
+        json!({"source": home.join("src"), "ref": "backup/src"}),
+    );
+    let path = format!("/api/jobs/{}", started.json()["job"]);
+    // With a folder in the log's place nothing can be recorded.
+    let (log, kept) = (dir.path().join("audit.log"), dir.path().join("kept"));
+    fs::rename(&log, &kept).unwrap();
+    fs::create_dir(&log).unwrap();
+    let mut reply = root.get(&path);
+    while reply.status == 200 {
+        assert_eq!(reply.json()["done"], false);
+        thread::sleep(Duration::from_millis(20));
+        reply = root.get(&path);
+    }
+    assert_eq!(reply.status, 500, "{}", reply.body);
+    assert_eq!(root.get(&path).status, 500);
+
+    fs::remove_dir(&log).unwrap();
+    fs::rename(&kept, &log).unwrap();
+    let done = root.get(&path).json();
+    assert!(done["result"]["snapshot"].is_string(), "{done}");
+    assert_eq!(root.get(&path).status, 404);
+    let last = Audit::new(&log).read(1, None).unwrap().remove(0);
+    assert_eq!((&*last.event, &*last.outcome), ("done:backup", "ok"));
+}
+
+#[test]
 fn share_links() {
     let dir = tempfile::tempdir().unwrap();
     let (_server, mut root, home) = start(dir.path());

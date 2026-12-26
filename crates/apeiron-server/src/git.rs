@@ -1,11 +1,12 @@
 //! `git clone`, `git fetch` and `git push` over HTTP from the web server
 //! (GIT.md §7): Git's smart protocol, version 0.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use apeiron::{Error, ErrorKind, GitPushedRef, GitRequest, GitServedRef, Repository};
+use apeiron::{Error, ErrorKind, GitPushedRef, GitRequest, GitServedRef, RefInfo, Repository};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as UrlPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -20,6 +21,10 @@ use crate::{App, Failure, Mode, blocking, lock, peer};
 
 /// One export into a Git copy at a time.
 static EXPORTING: Mutex<()> = Mutex::new(());
+
+/// What the last export into each Git copy of a site gave, by the path of
+/// the copy, with the refs it was made for.
+pub(crate) type Served = Mutex<HashMap<PathBuf, (Vec<RefInfo>, Vec<GitServedRef>)>>;
 
 #[derive(Deserialize)]
 pub(crate) struct Service {
@@ -54,7 +59,7 @@ pub(crate) async fn info_refs(
     if push && let Err(response) = may_push(&app, &user) {
         return *response;
     }
-    let refs = match visible_refs(&repo, &user, &cache, &prefix).await {
+    let refs = match visible_refs(&app, &repo, &user, &cache, &prefix).await {
         Ok(refs) => refs,
         Err(e) => return Failure::from(e).into_response(),
     };
@@ -173,6 +178,7 @@ pub(crate) async fn receive_pack(
         return text(StatusCode::BAD_REQUEST, "not a Git receive-pack request");
     };
     let results = {
+        let app = app.clone();
         let (repo, prefix, cache) = (repo.clone(), prefix.clone(), cache.clone());
         let user = user.clone();
         let updates = updates.clone();
@@ -184,7 +190,12 @@ pub(crate) async fn receive_pack(
                 path: cache,
                 prefix,
             };
-            repo.git_receive(&request, &updates, &pack, &|name| user.owns(name))
+            let results = repo.git_receive(&request, &updates, &pack, &|name| user.owns(name));
+            // Also after an error, which may leave some refs moved.
+            if let Mode::Web(web) = &app.mode {
+                lock(&web.git_served).remove(&request.path);
+            }
+            results
         })
         .await
     };
@@ -333,7 +344,7 @@ pub(crate) async fn upload_pack(
     let Some(request) = parse_request(&body) else {
         return text(StatusCode::BAD_REQUEST, "not a Git upload-pack request");
     };
-    let refs = match visible_refs(&repo, &user, &cache, &prefix).await {
+    let refs = match visible_refs(&app, &repo, &user, &cache, &prefix).await {
         Ok(refs) => refs,
         Err(e) => return Failure::from(e).into_response(),
     };
@@ -459,26 +470,70 @@ async fn signed_in(
 
 /// Brings the Git copy up to date and keeps the refs the user sees.
 async fn visible_refs(
+    app: &Arc<App>,
     repo: &Repository,
     user: &User,
     cache: &Path,
     prefix: &str,
 ) -> Result<Vec<GitServedRef>, Error> {
-    let repo = repo.clone();
+    let (app, repo) = (app.clone(), repo.clone());
     let request = GitRequest {
         path: cache.to_path_buf(),
         prefix: prefix.to_owned(),
     };
-    let refs = blocking(move || {
-        let _one = lock(&EXPORTING);
-        let _copy = copy_lock(&request.path)?;
-        repo.git_serve_refs(&request)
+    let refs = blocking(move || match &app.mode {
+        Mode::Web(web) => served_refs(&repo, &request, &web.git_served),
+        Mode::Local { .. } => Ok(Vec::new()),
     })
     .await?;
+    // What is remembered is for everyone; each user sees their own.
     Ok(refs
         .into_iter()
         .filter(|r| user.owns(&r.ref_name))
         .collect())
+}
+
+/// The refs of the Git copy, exported again only when a ref under the
+/// prefix changed since the last time or the copy was deleted.
+fn served_refs(
+    repo: &Repository,
+    request: &GitRequest,
+    served: &Served,
+) -> Result<Vec<GitServedRef>, Error> {
+    let own = format!("{}/", request.prefix);
+    let now = || -> Result<Vec<RefInfo>, Error> {
+        let mut refs = repo.refs()?;
+        refs.retain(|r| r.name.starts_with(&own));
+        Ok(refs)
+    };
+    let known = |refs: &Vec<RefInfo>| {
+        lock(served)
+            .get(&request.path)
+            .filter(|(made_for, _)| made_for == refs && request.path.exists())
+            .map(|(_, result)| result.clone())
+    };
+    if let Some(result) = known(&now()?) {
+        return Ok(result);
+    }
+    let _one = lock(&EXPORTING);
+    let _copy = copy_lock(&request.path)?;
+    // Another request may have exported while this one waited.
+    let refs = now()?;
+    if let Some(result) = known(&refs) {
+        return Ok(result);
+    }
+    let result = repo.git_serve_refs(request)?;
+    // A ref left out may be served once its objects are repaired, and one
+    // that moved meanwhile is in the result but not in `refs`: neither is
+    // remembered. Nor is an empty prefix, as anyone may ask for any name.
+    let offered = |r: &&RefInfo| {
+        let name = &r.name[own.len()..];
+        name.starts_with("heads/") || name.starts_with("tags/")
+    };
+    if !result.is_empty() && refs.iter().filter(offered).count() == result.len() && now()? == refs {
+        lock(served).insert(request.path.clone(), (refs, result.clone()));
+    }
+    Ok(result)
 }
 
 /// Whether `prefix` can name refs served to Git: lowercase letters, digits,
@@ -609,7 +664,66 @@ impl Write for Channel {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_request, pkt};
+    use std::fs;
+
+    use apeiron::{BackupRequest, GitRequest, Repository};
+
+    use super::{Served, lock, parse_request, pkt, served_refs};
+
+    #[test]
+    fn the_copy_is_exported_again_only_when_a_ref_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let repo = Repository::init(dir.path().join("repo")).unwrap();
+        let backup = |text: &str, name: &str| {
+            fs::write(source.join("a.txt"), text).unwrap();
+            repo.backup(BackupRequest::new(source.clone(), name))
+                .unwrap()
+                .wait()
+                .unwrap();
+        };
+        backup("one", "git/heads/main");
+        let request = GitRequest {
+            path: dir.path().join("copy/git.git"),
+            prefix: "git".to_owned(),
+        };
+        let served = Served::default();
+        let refs = || served_refs(&repo, &request, &served).unwrap();
+        // An export writes the copy's refs; a missing one tells that none ran.
+        let main = request.path.join("refs/heads/main");
+        let first = refs();
+        assert_eq!(first.len(), 1);
+        assert!(main.exists());
+        fs::remove_file(&main).unwrap();
+        assert_eq!(refs(), first);
+        assert!(!main.exists());
+        // A ref elsewhere changes nothing.
+        backup("two", "backup/other");
+        assert_eq!(refs(), first);
+        assert!(!main.exists());
+
+        // Forgotten, as after a push, or with the copy deleted: made again.
+        lock(&served).clear();
+        assert_eq!(refs(), first);
+        assert!(main.exists());
+        fs::remove_dir_all(&request.path).unwrap();
+        assert_eq!(refs(), first);
+        assert!(main.exists());
+
+        // A moved, a new and a deleted ref.
+        backup("three", "git/heads/main");
+        let moved = refs();
+        assert_ne!(moved, first);
+        backup("three", "git/heads/more");
+        assert_eq!(refs().len(), 2);
+        repo.delete_ref(&apeiron::DeleteRefRequest {
+            name: "git/heads/more".to_owned(),
+            expected: repo.resolve("git/heads/more").unwrap(),
+        })
+        .unwrap();
+        assert_eq!(refs(), moved);
+    }
 
     #[test]
     fn requests_are_read_from_packet_lines() {

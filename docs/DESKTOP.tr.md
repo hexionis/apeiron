@@ -80,6 +80,7 @@ Bir hata, API.tr.md §8.6'daki hata değeridir; durum kodu `invalid_input`, `amb
 | Sayfalar internetten hiçbir şey yüklemez | Çevrimdışı çalışırlar ve hiçbir şey sızdırmazlar |
 | Parola depoyu açmak için bir kez gönderilir ve yalnızca API'nin tutamacında tutulur | Arayüz onu asla saklamaz |
 | Her yanıtta yalnızca programın kendi dosyalarına izin veren bir `Content-Security-Policy`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` ve `Referrer-Policy: no-referrer` bulunur | Sayfalar başka yerden bir şey çalıştırmaz, önbelleklerde tutulmaz ve bir adres bir istekle dışarı çıkmaz |
+| Sayfalar, kabul eden bir tarayıcıya sıkıştırılmış (gzip) gönderilir; API'nin yanıtları asla sıkıştırılmaz | Sayfalar herkes için aynıdır; sıkıştırılmış bir yanıtın boyutu ise içindeki bir sırrı ele verebilir |
 
 ## 5. Bu işin parçası olmayanlar
 

@@ -4,7 +4,8 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -12,8 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 use apeiron::{BackupRequest, Error, ErrorKind, ListRequest, RefInfo, RemoteRequest, Repository};
 use serde_json::json;
 
-use crate::audit::{Actor, Audit};
-use crate::web::WebState;
+use crate::audit::{Actor, Audit, Event, Opened, hash, newest_lines};
 use crate::{App, Mode, lock};
 
 /// How often the refs are compared with those last replicated.
@@ -23,59 +23,89 @@ const EVERY: Duration = Duration::from_secs(30);
 pub(crate) const WEB_REF: &str = "apeiron/web";
 /// The shortest time between two such copies when only the log changed.
 const COPY_EVERY: Duration = Duration::from_secs(300);
+/// The event recorded for each push.
+const PUSH: &str = "replicate";
 /// How often a standby looks for a new copy.
 const FOLLOW_EVERY: Duration = Duration::from_secs(5);
 
-/// The files of the audit log and the links, with their times and sizes,
-/// as last copied.
+/// The files of the audit log and the links, with their times and sizes.
 type Seen = Vec<(PathBuf, Option<SystemTime>, u64)>;
+
+/// What the last copy held.
+struct Copied {
+    at: Instant,
+    seen: Seen,
+    /// The hash of the newest line of the log in it.
+    line: Option<String>,
+}
 
 /// Stores the audit log and the share links as a snapshot of [`WEB_REF`]:
 /// at once when the links changed, and when only the log did, once the
-/// last copy is five minutes old.
+/// last copy is `every` old and more than pushes were recorded since.
 fn copy_state(
     repo: &Repository,
-    web: &WebState,
-    last: &mut Option<(Instant, Seen)>,
+    audit: &Audit,
+    shares: &Path,
+    every: Duration,
+    last: &mut Option<Copied>,
 ) -> Result<(), Error> {
     let io = |e: std::io::Error| Error::new(ErrorKind::Io, e.to_string());
-    let mut files = web.audit.files()?;
-    let shares = web.shares.file().to_path_buf();
-    if shares.exists() {
-        files.push(shares.clone());
-    }
-    let seen: Seen = files
+    let mut log = audit.open()?;
+    let mut seen: Seen = log
         .iter()
-        .filter_map(|f| {
-            fs::metadata(f)
-                .ok()
-                .map(|m| (f.clone(), m.modified().ok(), m.len()))
-        })
+        .map(|f| (f.path.clone(), f.modified, f.len))
         .collect();
-    let links = |s: &Seen| s.iter().find(|(f, _, _)| *f == shares).cloned();
-    let wait = match last.as_ref() {
-        None => false,
-        Some((_, before)) if *before == seen => return Ok(()),
-        Some((at, before)) => links(before) == links(&seen) && at.elapsed() < COPY_EVERY,
-    };
-    if wait || seen.is_empty() {
+    let links = fs::metadata(shares)
+        .ok()
+        .map(|m| (shares.to_path_buf(), m.modified().ok(), m.len()));
+    let has_links = links.is_some();
+    seen.extend(links);
+    if seen.is_empty() {
         return Ok(());
     }
+    if let Some(copied) = last.as_ref() {
+        if copied.seen == seen {
+            return Ok(());
+        }
+        let links = |s: &Seen| s.iter().find(|(f, _, _)| f == shares).cloned();
+        if links(&copied.seen) == links(&seen)
+            && (copied.at.elapsed() < every || only_pushes(&mut log, copied.line.as_deref())?)
+        {
+            return Ok(());
+        }
+    }
+    let mut line = None;
+    newest_lines(&mut log, |l| {
+        line = Some(hash(l));
+        false
+    })?;
     // A folder beside the log, as private as the log itself.
-    let Some(dir) = web.audit.file().parent().map(|d| d.join(".web-copy")) else {
+    let Some(dir) = audit.file().parent().map(|d| d.join(".web-copy")) else {
         return Ok(());
     };
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("audit")).map_err(io)?;
     let copied = (|| {
-        for file in &files {
-            let name = file.file_name().unwrap_or_default();
-            let to = if *file == shares {
-                dir.join("shares.json")
-            } else {
-                dir.join("audit").join(name)
-            };
-            fs::copy(file, to).map_err(io)?;
+        for file in &mut log {
+            let name = file.path.file_name().unwrap_or_default();
+            let to = dir.join("audit").join(name);
+            // A part is never written again: as a link it keeps its time,
+            // by which the backup knows it and does not read it again.
+            if file.rotated && fs::hard_link(&file.path, &to).is_ok() {
+                continue;
+            }
+            // From the opened file, which may be a part by now.
+            file.file.seek(SeekFrom::Start(0)).map_err(io)?;
+            let mut out = fs::File::create(&to).map_err(io)?;
+            let mode = file.file.metadata().map_err(io)?.permissions();
+            out.set_permissions(mode).map_err(io)?;
+            std::io::copy(&mut (&file.file).take(file.len), &mut out).map_err(io)?;
+            if let Some(time) = file.modified {
+                out.set_modified(time).map_err(io)?;
+            }
+        }
+        if has_links {
+            fs::copy(shares, dir.join("shares.json")).map_err(io)?;
         }
         let mut request = BackupRequest::new(dir.clone(), WEB_REF);
         request.message = Some("the web server's audit log and share links".to_owned());
@@ -83,8 +113,27 @@ fn copy_state(
     })();
     let _ = fs::remove_dir_all(&dir);
     copied?;
-    *last = Some((Instant::now(), seen));
+    *last = Some(Copied {
+        at: Instant::now(),
+        seen,
+        line,
+    });
     Ok(())
+}
+
+/// Whether every line of the log after the one with the hash `copied` is
+/// about a push to a replica. A copy made for those would be pushed and
+/// recorded in turn, and so without end; they go with the next copy.
+fn only_pushes(log: &mut [Opened], copied: Option<&str>) -> Result<bool, Error> {
+    let mut only = true;
+    newest_lines(log, |line| {
+        if copied == Some(hash(line).as_str()) {
+            return false;
+        }
+        only = serde_json::from_slice::<Event>(line).is_ok_and(|e| e.event == PUSH);
+        only
+    })?;
+    Ok(only)
 }
 
 /// On a standby: takes the share links of the primary's last copy
@@ -170,7 +219,13 @@ fn run(remotes: &[String], app: &Weak<App>, woken: &Receiver<()>) {
         // A copy that fails is tried again next round; replicas still get
         // the refs.
         if !web.standby() {
-            let _ = copy_state(&repo, web, &mut copied);
+            let _ = copy_state(
+                &repo,
+                &web.audit,
+                web.shares.file(),
+                COPY_EVERY,
+                &mut copied,
+            );
         }
         let Ok(refs) = repo.refs() else { continue };
         if done.as_ref() == Some(&refs) {
@@ -234,5 +289,103 @@ fn push(repo: &Repository, remote: &str) -> (String, serde_json::Value) {
 /// Records a round; a log that cannot be written stops nothing, the next
 /// round tries again.
 fn record(audit: &Audit, detail: serde_json::Value, outcome: &str) {
-    let _ = audit.record(&Actor::default(), "replicate", detail, outcome);
+    let _ = audit.record(&Actor::default(), PUSH, detail, outcome);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_push_alone_makes_no_new_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path().join("repo")).unwrap();
+        let state = dir.path().join("state");
+        let audit = Audit::new(state.join("audit.log")).rotating_at(1000);
+        let shares = state.join("shares.json");
+        let mut last = None;
+        let mut copy = |every| {
+            copy_state(&repo, &audit, &shares, every, &mut last).unwrap();
+            repo.resolve(WEB_REF).ok()
+        };
+        let now = Duration::ZERO;
+        assert_eq!(copy(now), None);
+        let real = || audit.record(&Actor::default(), "call:list", json!({}), "ok");
+        let pushed = |outcome: &str| record(&audit, json!({"remote": "dr"}), outcome);
+
+        real().unwrap();
+        let first = copy(now);
+        assert!(first.is_some());
+        // Neither a push that worked nor one that failed, which the log
+        // still holds, leads to another; also once the log was rotated.
+        pushed("ok");
+        assert_eq!(copy(now), first);
+        for _ in 0..12 {
+            pushed("io");
+            assert_eq!(copy(now), first);
+        }
+        assert!(audit.open().unwrap().len() > 1);
+        assert_eq!(audit.read(100, None).unwrap().len(), 14);
+
+        // A real event does, with pushes before and after it.
+        real().unwrap();
+        pushed("ok");
+        assert_eq!(copy(COPY_EVERY), first);
+        let second = copy(now);
+        assert_ne!(second, first);
+        pushed("ok");
+        assert_eq!(copy(now), second);
+        // So do new links, at once.
+        fs::write(&shares, "{}").unwrap();
+        assert_ne!(copy(COPY_EVERY), second);
+
+        // The copy is a whole log, and the parts and the folder stay.
+        let out = dir.path().join("out");
+        let request = apeiron::RestoreRequest {
+            snapshot: WEB_REF.to_owned(),
+            target: out.clone(),
+            path: "".into(),
+            overwrite: false,
+        };
+        repo.restore(request).unwrap().wait().unwrap();
+        let copied = Audit::new(out.join("audit/audit.log"));
+        assert_eq!(copied.verify().unwrap(), audit.verify().unwrap());
+        assert!(!state.join(".web-copy").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn parts_go_into_the_copy_as_they_are() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path().join("repo")).unwrap();
+        let audit = Audit::new(dir.path().join("state/audit.log")).rotating_at(1000);
+        for _ in 0..12 {
+            audit
+                .record(&Actor::default(), "call:list", json!({}), "ok")
+                .unwrap();
+        }
+        let shares = dir.path().join("state/shares.json");
+        copy_state(&repo, &audit, &shares, Duration::ZERO, &mut None).unwrap();
+        let entries = repo
+            .list(&ListRequest {
+                snapshot: WEB_REF.to_owned(),
+                path: "audit".into(),
+            })
+            .unwrap();
+        let log = audit.open().unwrap();
+        assert!(log.len() > 1);
+        assert_eq!(entries.len(), log.len());
+        // The time is what a backup knows an unchanged file by.
+        for file in log {
+            let name = file.path.file_name().unwrap().to_string_lossy();
+            let entry = entries.iter().find(|e| e.name.to_string() == name).unwrap();
+            let time = entry.mtime.as_ref().unwrap();
+            let kept = file.file.metadata().unwrap();
+            assert_eq!(
+                (time.seconds, i64::from(time.nanos)),
+                (kept.mtime(), kept.mtime_nsec())
+            );
+        }
+    }
 }

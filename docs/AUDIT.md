@@ -52,7 +52,7 @@ The log is `audit.log` in the state folder (`~/.local/state/apeiron` on Linux), 
 | `outcome` | `ok`, or the error kind (`not_found`, `key`, `unsupported` …); a long operation is recorded as `ok` when it is allowed and starts, and its result comes with `done:` |
 | `prev` | SHA-256 of the previous line's bytes, hex; 64 zeros on the first line |
 
-A short operation is recorded after it runs, so no result leaves unrecorded; a long one before it starts, so nothing runs unrecorded. Lines are only ever appended. Each is written under a lock (`audit.log.lock` beside the log), so the server and `apeiron web user` can write at the same time and readers never see half a line, and flushed to disk before the request goes on. If a line cannot be written, the request fails: nothing happens that is not recorded.
+A short operation is recorded after it runs, so no result leaves unrecorded; a long one before it starts, so nothing runs unrecorded. Lines are only ever appended. Each is written under a lock (`audit.log.lock` beside the log), so the server and `apeiron web user` can write at the same time and readers never see half a line, and flushed to disk before the request goes on. If a line cannot be written, the request fails: nothing happens that is not recorded. A reader holds the lock only while it opens the files and reads what they held then, so reading or checking a long log does not hold up the server.
 
 ## 3. Checking it
 

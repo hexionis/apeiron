@@ -52,7 +52,7 @@ Kayıt, durum klasöründeki (Linux'ta `~/.local/state/apeiron`) `audit.log` dos
 | `outcome` | `ok` ya da hata türü (`not_found`, `key`, `unsupported` …); uzun bir işlem izin verilip başladığında `ok` olarak kaydedilir, sonucu `done:` ile gelir |
 | `prev` | Önceki satırın baytlarının SHA-256 özeti, onaltılık; ilk satırda 64 sıfır |
 
-Kısa bir işlem çalıştıktan sonra kaydedilir, böylece hiçbir sonuç kaydedilmeden dışarı çıkmaz; uzun bir işlem başlamadan önce kaydedilir, böylece hiçbir şey kaydedilmeden çalışmaz. Satırlara yalnızca ekleme yapılır. Her biri bir kilitle (kaydın yanındaki `audit.log.lock`) yazılır, böylece sunucu ve `apeiron web user` aynı anda yazabilir ve okuyanlar asla yarım satır görmez; istek sürmeden önce diske aktarılır. Bir satır yazılamazsa istek başarısız olur: kaydedilmeyen hiçbir şey olmaz.
+Kısa bir işlem çalıştıktan sonra kaydedilir, böylece hiçbir sonuç kaydedilmeden dışarı çıkmaz; uzun bir işlem başlamadan önce kaydedilir, böylece hiçbir şey kaydedilmeden çalışmaz. Satırlara yalnızca ekleme yapılır. Her biri bir kilitle (kaydın yanındaki `audit.log.lock`) yazılır, böylece sunucu ve `apeiron web user` aynı anda yazabilir ve okuyanlar asla yarım satır görmez; istek sürmeden önce diske aktarılır. Bir satır yazılamazsa istek başarısız olur: kaydedilmeyen hiçbir şey olmaz. Okuyan bir program kilidi yalnızca dosyaları açarken tutar ve o anda içlerinde ne varsa onu okur; böylece uzun bir kaydı okumak ya da denetlemek sunucuyu bekletmez.
 
 ## 3. Denetlemek
 

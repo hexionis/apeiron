@@ -128,6 +128,17 @@ function show(...nodes) {
   document.documentElement.scrollTop = 0;
 }
 
+// Making a formatter is slow and a page formats thousands of values, so
+// each is made once.
+const wholeNumber = new Intl.NumberFormat(lang, { maximumFractionDigits: 0 });
+const oneDigit = new Intl.NumberFormat(lang, { maximumFractionDigits: 1 });
+const toMinutes = new Intl.DateTimeFormat(lang, { dateStyle: "medium", timeStyle: "short" });
+const toSeconds = new Intl.DateTimeFormat(lang, { dateStyle: "medium", timeStyle: "medium" });
+
+// A date no calendar has, as a file may carry, is shown as such; a
+// formatter would throw.
+const dateText = (format, date) => (Number.isNaN(date.getTime()) ? String(date) : format.format(date));
+
 function bytes(n) {
   const units = ["B", "KB", "MB", "GB", "TB"];
   let value = n;
@@ -136,13 +147,39 @@ function bytes(n) {
     value /= 1024;
     unit += 1;
   }
-  const digits = unit === 0 || value >= 100 ? 0 : 1;
-  return `${value.toLocaleString(lang, { maximumFractionDigits: digits })} ${units[unit]}`;
+  const format = unit === 0 || value >= 100 ? wholeNumber : oneDigit;
+  return `${format.format(value)} ${units[unit]}`;
 }
 
 function when(time) {
   if (!time) return "";
-  return new Date(time.seconds * 1000).toLocaleString(lang, { dateStyle: "medium", timeStyle: "short" });
+  return dateText(toMinutes, new Date(time.seconds * 1000));
+}
+
+// Rows added to a table at once.
+const ROWS_AT_ONCE = 300;
+
+// A table with the row `row(item)` for each item. A long one grows in
+// pieces, so its first rows show at once; until it is whole it is busy, and
+// a screen reader waits.
+function longTable(items, row) {
+  const body = h("tbody");
+  const table = h("table", {}, body);
+  let next = 0;
+  const more = () => {
+    // The user went to another page.
+    if (next > 0 && !table.isConnected) return;
+    body.append(...items.slice(next, next + ROWS_AT_ONCE).map(row));
+    next += ROWS_AT_ONCE;
+    if (next < items.length) {
+      table.setAttribute("aria-busy", "true");
+      setTimeout(more);
+    } else {
+      table.removeAttribute("aria-busy");
+    }
+  };
+  more();
+  return table;
 }
 
 function message(kind, text) {
@@ -541,7 +578,7 @@ async function browse(snapshot, path) {
         h("button", { type: "button", class: "link", onclick: () => browse(snapshot, parts.slice(0, i + 1).join("/")) }, part),
       ]),
     );
-    const rows = entries.map((e) => {
+    const row = (e) => {
       const full = path ? `${path}/${e.name}` : e.name;
       const name = e.kind === "dir"
         ? h("button", { type: "button", class: "link", onclick: () => browse(snapshot, full) }, `📁 ${e.name}`)
@@ -557,10 +594,10 @@ async function browse(snapshot, path) {
           may.share() && e.kind !== "symlink" ? h("button", { type: "button", onclick: () => share(snapshot, full) }, t("share")) : null,
         )),
       );
-    });
+    };
     show(
       h("h1", {}, t("browse_heading", { time: when(snapshot.time) })),
-      h("div", { class: "card" }, crumbs, rows.length ? h("table", {}, h("tbody", {}, rows)) : h("p", { class: "muted" }, t("empty_folder"))),
+      h("div", { class: "card" }, crumbs, entries.length ? longTable(entries, row) : h("p", { class: "muted" }, t("empty_folder"))),
       may.share() ? h("div", { class: "actions" }, h("button", { type: "button", onclick: () => share(snapshot, path) }, t("share_folder"))) : null,
     );
   } catch (err) {
@@ -634,12 +671,31 @@ function wordChanges(a, b) {
   const x = words(a);
   const y = words(b);
   if (x.length * y.length > 40000) return null;
-  const len = Array.from({ length: x.length + 1 }, () => new Array(y.length + 1).fill(0));
-  for (let i = x.length - 1; i >= 0; i--) {
-    for (let j = y.length - 1; j >= 0; j--) {
-      len[i][j] = x[i] === y[j] ? len[i + 1][j + 1] + 1 : Math.max(len[i + 1][j], len[i][j + 1]);
+  // Most of a changed line is as before: only what lies between the common
+  // start and end needs the table.
+  let start = 0;
+  while (start < x.length && start < y.length && x[start] === y[start]) start++;
+  let xEnd = x.length;
+  let yEnd = y.length;
+  while (xEnd > start && yEnd > start && x[xEnd - 1] === y[yEnd - 1]) {
+    xEnd--;
+    yEnd--;
+  }
+  // The table's rows one after another; no length in it is above 200, as
+  // the shorter side has at most that many words.
+  const width = yEnd - start + 1;
+  const table = new Uint16Array((xEnd - start + 1) * width);
+  for (let i = xEnd - 1; i >= start; i--) {
+    for (let j = yEnd - 1; j >= start; j--) {
+      const at = (i - start) * width + j - start;
+      table[at] = x[i] === y[j] ? table[at + width + 1] + 1 : Math.max(table[at + width], table[at + 1]);
     }
   }
+  // The longest common sequence of what follows `i` and `j`. Within the
+  // common end one side is the end of the other, so it is the shorter one.
+  const len = (i, j) => (i >= xEnd || j >= yEnd
+    ? Math.min(x.length - i, y.length - j)
+    : table[(i - start) * width + j - start] + x.length - xEnd);
   const old = [];
   const now = [];
   let i = 0;
@@ -648,7 +704,7 @@ function wordChanges(a, b) {
     if (i < x.length && j < y.length && x[i] === y[j]) {
       old.push([x[i++], false]);
       now.push([y[j++], false]);
-    } else if (j >= y.length || (i < x.length && len[i + 1][j] >= len[i][j + 1])) {
+    } else if (j >= y.length || (i < x.length && len(i + 1, j) >= len(i, j + 1))) {
       old.push([x[i++], true]);
     } else {
       now.push([y[j++], true]);
@@ -685,7 +741,10 @@ function diffLines(text) {
     const kind = line.startsWith("@@") ? "hunk" : line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : "";
     out.push(h("span", { class: kind }, line));
   }
-  return h("pre", { class: "diff" }, out);
+  const block = h("pre", { class: "diff" }, out);
+  // Its height while it is off the screen and not laid out (style.css).
+  block.style.containIntrinsicBlockSize = `auto ${lines.length}lh`;
+  return block;
 }
 
 async function compare(snapshot) {
@@ -723,7 +782,7 @@ function verify() {
     const damaged = result.damaged_files.length + result.damaged_objects.length;
     status.replaceChildren(damaged
       ? message("bad", t("verify_bad", { count: damaged }))
-      : message("good", t("verify_ok", { objects: result.objects_checked.toLocaleString(lang) })));
+      : message("good", t("verify_ok", { objects: wholeNumber.format(result.objects_checked) })));
   } }, t("verify_button"));
   show(h("h1", {}, t("verify_heading")), h("div", { class: "card" }, h("p", { class: "muted" }, t("verify_intro")), h("div", { class: "actions" }, button)), status);
 }
@@ -773,7 +832,7 @@ function reportView(r) {
     ["report_encrypted", r.repository.encrypted ? t("yes") : t("no")],
     ...(r.repository.encrypted ? [["report_passwords", r.repository.passwords], ["report_recovery_keys", r.repository.recovery_keys]] : []),
     ["report_verified", r.verify
-      ? t("report_verified_result", { objects: r.verify.objects_checked.toLocaleString(lang), damaged: r.verify.damaged_files.length + r.verify.damaged_objects.length })
+      ? t("report_verified_result", { objects: wholeNumber.format(r.verify.objects_checked), damaged: r.verify.damaged_files.length + r.verify.damaged_objects.length })
       : t("report_not_verified")],
   ];
   const refs = r.refs.map((f) => h("tr", {},
@@ -1309,7 +1368,7 @@ async function reviewView(id) {
   const steps = r.events.map((e) => h("div", { class: "change" },
     h("h3", {}, h("span", { class: "badge" }, t(action[e.action])), e.author, e.path ? ` · ${e.path}${e.line ? `:${e.line}` : ""}` : null,
       h("span", { class: "muted" }, ` · ${when({ seconds: e.time })}`)),
-    e.text ? h("p", { style: "white-space: pre-wrap" }, e.text) : null,
+    e.text ? h("p", { class: "written" }, e.text) : null,
   ));
   const text = h("textarea", { rows: 4 });
   const path = h("select", {}, h("option", { value: "" }, t("review_whole")),
@@ -1493,7 +1552,7 @@ function sharedUpload(secret, view) {
   );
 }
 
-const until = (time) => new Date(time).toLocaleString(lang, { dateStyle: "medium", timeStyle: "short" });
+const until = (time) => dateText(toMinutes, new Date(time));
 
 async function shares() {
   showNav("shares");
@@ -1558,7 +1617,7 @@ async function shared(secret, path = "") {
           h("button", { type: "button", class: "link", onclick: () => shared(secret, parts.slice(0, i + 1).join("/")) }, part),
         ]),
       );
-      const rows = view.entries.map((e) => {
+      const row = (e) => {
         const full = path ? `${path}/${e.name}` : e.name;
         const name = e.kind === "dir"
           ? h("button", { type: "button", class: "link", onclick: () => shared(secret, full) }, `📁 ${e.name}`)
@@ -1569,11 +1628,11 @@ async function shared(secret, path = "") {
           h("td", {}, when(e.mtime)),
           h("td", {}, e.kind === "file" ? download(full) : null),
         );
-      });
-      const zip = rows.length
+      };
+      const zip = view.entries.length
         ? h("div", { class: "actions" }, h("a", { class: "button", href: `${base}/zip?path=${encodeURIComponent(path)}`, download: "" }, t("download_zip")))
         : null;
-      body = [crumbs, rows.length ? h("table", {}, h("tbody", {}, rows)) : h("p", { class: "muted" }, t("empty_folder")), zip];
+      body = [crumbs, view.entries.length ? longTable(view.entries, row) : h("p", { class: "muted" }, t("empty_folder")), zip];
     }
     show(
       h("h1", {}, t("shared_heading")),
@@ -1622,7 +1681,7 @@ async function activity() {
   try {
     const events = await api("GET", "/api/audit?limit=200");
     const rows = events.map((e) => h("tr", {},
-      h("td", {}, new Date(e.time).toLocaleString(lang, { dateStyle: "medium", timeStyle: "medium" })),
+      h("td", {}, dateText(toSeconds, new Date(e.time))),
       h("td", {}, e.user || "—"),
       h("td", {}, e.event),
       h("td", { class: e.outcome === "ok" ? "" : "bad" }, e.outcome),
