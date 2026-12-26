@@ -7,7 +7,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use apeiron::{FileReader, Kind, ListRequest, Repository, Time};
@@ -17,22 +17,19 @@ use fuser::{
     ReplyEmpty, ReplyEntry, ReplyOpen, Request,
 };
 
+use crate::cache::{Cached, lock};
 use crate::inodes::Inodes;
-use crate::tree::{Child, Node, Tree};
+use crate::tree::{Child, Node};
 
 /// Snapshots never change; ref folders may, so they are kept only briefly.
 const SNAPSHOT_TTL: Duration = Duration::from_secs(3600);
 const REF_TTL: Duration = Duration::from_secs(1);
 
 struct Mount {
-    tree: Tree,
+    cached: Cached,
     inodes: Inodes,
     open: Mutex<HashMap<u64, FileReader>>,
     next_handle: Mutex<u64>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn errno(e: &apeiron::Error) -> Errno {
@@ -92,19 +89,21 @@ impl Filesystem for Mount {
         let Some(parent) = self.get(parent) else {
             return reply.error(Errno::ENOENT);
         };
-        match self.tree.child(&parent.node, name.as_bytes()) {
-            Ok(Some(child)) => {
-                let ino = self.inodes.number(&child);
-                // The name `latest` stands for another snapshot tomorrow.
-                reply.entry(
-                    &Self::ttl(&parent),
-                    &Self::attr(req, ino, &child),
-                    Generation(0),
-                );
-            }
-            Ok(None) => reply.error(Errno::ENOENT),
-            Err(e) => reply.error(errno(&e)),
-        }
+        let children = match self.cached.children(&parent.node) {
+            Ok((children, _)) => children,
+            Err(e) => return reply.error(errno(&e)),
+        };
+        let Some(child) = children.find(name.as_bytes()) else {
+            return reply.error(Errno::ENOENT);
+        };
+        let ino = self.inodes.number(&child);
+        // The name `latest` stands for another snapshot tomorrow. The system
+        // keeps it only for what is left of our second, not for one more.
+        let ttl = match parent.node {
+            Node::Snap { .. } => SNAPSHOT_TTL,
+            _ => self.cached.fresh_for(&parent.node),
+        };
+        reply.entry(&ttl, &Self::attr(req, ino, &child), Generation(0));
     }
 
     fn getattr(&self, req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
@@ -132,24 +131,28 @@ impl Filesystem for Mount {
         let Some(dir) = self.get(ino) else {
             return reply.error(Errno::ENOENT);
         };
-        let children = match self.tree.children(&dir.node) {
-            Ok(children) => children,
+        let children = match self.cached.children(&dir.node) {
+            Ok((children, _)) => children,
             Err(e) => return reply.error(errno(&e)),
         };
-        let mut entries = vec![
-            (ino.0, FileType::Directory, b".".to_vec()),
-            (ino.0, FileType::Directory, b"..".to_vec()),
-        ];
-        for child in children {
+        // The offset of an entry is where the one after it starts; `.` and
+        // `..` come first. Only what fits into this reply is made.
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        for (i, name) in [".", ".."].iter().enumerate().skip(start) {
+            if reply.add(ino, i as u64 + 1, FileType::Directory, name) {
+                return reply.ok();
+            }
+        }
+        let first = start.saturating_sub(2);
+        for (i, child) in children.starting_at(first).enumerate() {
             let kind = match child.kind {
                 Kind::Dir => FileType::Directory,
                 Kind::File => FileType::RegularFile,
                 Kind::Symlink => FileType::Symlink,
             };
-            entries.push((self.inodes.number(&child), kind, child.name));
-        }
-        for (i, (n, kind, name)) in entries.into_iter().enumerate().skip(offset as usize) {
-            if reply.add(INodeNo(n), i as u64 + 1, kind, OsStr::from_bytes(&name)) {
+            let number = INodeNo(self.inodes.number(&child));
+            let next = (first + i) as u64 + 3;
+            if reply.add(number, next, kind, OsStr::from_bytes(&child.name)) {
                 break;
             }
         }
@@ -172,7 +175,7 @@ impl Filesystem for Mount {
             snapshot: id.to_hex(),
             path,
         };
-        match self.tree.repo().open_file(&request) {
+        match self.cached.repo().open_file(&request) {
             Ok(reader) => {
                 let mut next = lock(&self.next_handle);
                 *next += 1;
@@ -246,7 +249,7 @@ impl Mounted {
 /// Mounts the snapshots of `repo` read-only at the empty folder `at`.
 pub fn mount(repo: Repository, at: &Path) -> io::Result<Mounted> {
     let mount = Mount {
-        tree: Tree::new(repo),
+        cached: Cached::new(repo),
         inodes: Inodes::new(),
         open: Mutex::default(),
         next_handle: Mutex::new(0),

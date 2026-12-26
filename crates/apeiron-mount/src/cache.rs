@@ -1,5 +1,5 @@
-//! What the macOS and Windows sides keep of a repository between two
-//! requests: the folders of refs for a second, and the files last read.
+//! What is kept of a repository between two requests: the folders of refs
+//! for a second and, on macOS and Windows, the files last read.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use apeiron::{Error, ErrorKind, FileReader, ListRequest, Repository, Time};
 
-use crate::tree::{Child, Node, Tree};
+use crate::tree::{Children, Node, Tree};
 
 /// How long the folder of a ref is believed.
 const REF_TTL: Duration = Duration::from_secs(1);
@@ -20,7 +20,7 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 struct Folder {
     read: Instant,
-    children: Arc<Vec<Child>>,
+    children: Children,
     changed: Time,
 }
 
@@ -48,16 +48,16 @@ impl Cached {
 
     /// The entries of a folder and, for a folder of refs, when they were
     /// first seen to be these.
-    pub(crate) fn children(&self, node: &Node) -> apeiron::Result<(Arc<Vec<Child>>, Option<Time>)> {
+    pub(crate) fn children(&self, node: &Node) -> apeiron::Result<(Children, Option<Time>)> {
         if let Node::Snap { .. } = node {
-            return Ok((Arc::new(self.tree.children(node)?), None));
+            return Ok((self.tree.children(node)?, None));
         }
         if let Some(f) = lock(&self.folders).get(node)
             && f.read.elapsed() < REF_TTL
         {
             return Ok((f.children.clone(), Some(f.changed)));
         }
-        let children = Arc::new(self.tree.children(node)?);
+        let children = self.tree.children(node)?;
         let mut folders = lock(&self.folders);
         let changed = match folders.get(node) {
             Some(f) if f.children == children => f.changed,
@@ -72,6 +72,14 @@ impl Cached {
             },
         );
         Ok((children, Some(changed)))
+    }
+
+    /// How much longer the folder of a ref is believed.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fresh_for(&self, node: &Node) -> Duration {
+        lock(&self.folders)
+            .get(node)
+            .map_or(Duration::ZERO, |f| REF_TTL.saturating_sub(f.read.elapsed()))
     }
 
     /// Reads the folders of refs again at their next use.

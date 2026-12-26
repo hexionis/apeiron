@@ -55,27 +55,33 @@ impl Watches {
         ready
     }
 
-    /// Whether a job would be ready by now.
-    pub(crate) fn any_ready(&self, now: Instant) -> bool {
-        self.watched.values().any(|(quiet, mark, _)| {
-            mark.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_some_and(|at| now.duration_since(at) >= *quiet)
-        })
+    /// When the first job becomes ready if its folder stays quiet; `None`
+    /// when no folder changed.
+    pub(crate) fn next_ready(&self) -> Option<Instant> {
+        self.watched
+            .values()
+            .filter_map(|(quiet, mark, _)| {
+                let changed = *mark.lock().unwrap_or_else(PoisonError::into_inner);
+                Some(changed? + *quiet)
+            })
+            .min()
     }
 }
 
 /// Whether `path` is in one of `folders`, also after resolving it; a path
 /// that no longer exists is resolved through its parent.
 fn inside(path: &Path, folders: &[PathBuf]) -> bool {
+    let within = |p: &Path| folders.iter().any(|f| p.starts_with(f));
+    // A backup into the folder makes many events, and nearly all of them
+    // are settled without asking the system.
+    if within(path) {
+        return true;
+    }
     let resolved = path.canonicalize().ok().or_else(|| {
         let name = path.file_name()?;
         Some(path.parent()?.canonicalize().ok()?.join(name))
     });
-    [Some(path.to_path_buf()), resolved]
-        .into_iter()
-        .flatten()
-        .any(|p| folders.iter().any(|f| p.starts_with(f)))
+    resolved.is_some_and(|p| within(&p))
 }
 
 /// Starts watching `folder`; changes inside the repository, when it lies in
@@ -85,10 +91,8 @@ fn watch(folder: &Path, repo: &Path) -> notify::Result<(Mark, RecommendedWatcher
     let marked = mark.clone();
     // The same folder can be written several ways (on Windows a short name
     // or a `\\?\` prefix), so both the given and the resolved form count.
-    let repo: Vec<PathBuf> = [Some(repo.to_path_buf()), repo.canonicalize().ok()]
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut repo = vec![repo.to_path_buf()];
+    repo.extend(repo[0].canonicalize().ok().filter(|r| *r != repo[0]));
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let Ok(event) = event else { return };
         if matches!(event.kind, EventKind::Access(_)) {
@@ -155,7 +159,9 @@ mod tests {
         assert!(watches.take_ready(Instant::now()).is_empty());
 
         std::fs::write(folder.join("a.txt"), b"one").unwrap();
-        assert!(eventually(|| watches.any_ready(Instant::now())));
+        assert!(eventually(|| {
+            watches.next_ready().is_some_and(|at| at <= Instant::now())
+        }));
         assert_eq!(watches.take_ready(Instant::now()), ["docs"]);
         // Taking it clears the mark.
         assert!(watches.take_ready(Instant::now() + quiet).is_empty());
@@ -168,7 +174,7 @@ mod tests {
         // Writes into the repository inside the folder do not count.
         std::fs::write(repo.join("pack"), b"data").unwrap();
         std::thread::sleep(Duration::from_secs(1));
-        assert!(!watches.any_ready(Instant::now() + quiet));
+        assert_eq!(watches.next_ready(), None);
     }
 
     #[test]

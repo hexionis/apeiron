@@ -40,6 +40,14 @@ fn key(path: &str) -> String {
     path.to_uppercase()
 }
 
+/// Whether [`key`] is the same for both, without making it: a lookup asks
+/// this about every name of a folder.
+fn same(a: &str, b: &str) -> bool {
+    a.chars()
+        .flat_map(char::to_uppercase)
+        .eq(b.chars().flat_map(char::to_uppercase))
+}
+
 fn parts(path: &str) -> impl DoubleEndedIterator<Item = &str> {
     path.split('\\').filter(|p| !p.is_empty())
 }
@@ -89,9 +97,10 @@ impl Projected {
         let (children, _) = self.cached.children(node)?;
         let mut names = HashSet::new();
         Ok(children
-            .iter()
-            .filter(|c| windows_name(&c.name).is_some_and(|n| names.insert(key(n))))
-            .cloned()
+            .names()
+            .enumerate()
+            .filter(|(_, name)| windows_name(name).is_some_and(|n| names.insert(key(n))))
+            .filter_map(|(i, _)| children.get(i))
             .collect())
     }
 
@@ -102,12 +111,13 @@ impl Projected {
             if at.kind != Kind::Dir {
                 return Ok(None);
             }
-            let wanted = key(part);
-            let found = self
-                .shown(&at.node)?
-                .into_iter()
-                .find(|c| windows_name(&c.name).is_some_and(|n| key(n) == wanted));
-            match found {
+            // The first of the names that are the same to Windows, as in
+            // `shown`.
+            let (children, _) = self.cached.children(&at.node)?;
+            let found = children
+                .names()
+                .position(|name| windows_name(name).is_some_and(|n| same(n, part)));
+            match found.and_then(|i| children.get(i)) {
                 Some(child) => at = child,
                 None => return Ok(None),
             }
@@ -412,6 +422,14 @@ mod tests {
             assert_eq!(windows_name(bad.as_bytes()), None, "{bad:?}");
         }
         assert_eq!(windows_name(b"\xff"), None);
+        for (a, b) in [
+            ("straße", "STRASSE"),
+            ("ΟΔΟΣ", "οδος"),
+            ("ı", "i"),
+            ("a", "b"),
+        ] {
+            assert_eq!(same(a, b), key(a) == key(b), "{a} {b}");
+        }
     }
 
     #[cfg(unix)]
@@ -449,7 +467,10 @@ mod tests {
                 link("up", true, "..\\sub\\deep"),
             ]
         );
-        // Of `A` and `a`, one.
-        assert_eq!(p.list("backup\\docs\\latest").unwrap().len(), 2);
+        // Of `A` and `a`, one, and a lookup of either finds that one.
+        let latest = p.list("backup\\docs\\latest").unwrap();
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest[0].name, "A");
+        assert_eq!(p.item("backup\\docs\\latest\\a").unwrap().name, "A");
     }
 }

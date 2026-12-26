@@ -5040,7 +5040,7 @@ fn run_daemon(
     }
     match command {
         DaemonCommand::Run { no_notify, metrics } => {
-            let daemon = Daemon::start(paths.clone())
+            let mut daemon = Daemon::start(paths.clone())
                 .map_err(daemon_error)?
                 .notify_failures(!no_notify);
             if let Some(address) = metrics {
@@ -5050,7 +5050,11 @@ fn run_daemon(
             }
             let stop = Arc::new(AtomicBool::new(false));
             let flag = stop.clone();
-            let _ = ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed));
+            let waker = daemon.waker();
+            let _ = ctrlc::set_handler(move || {
+                flag.store(true, Ordering::Relaxed);
+                waker.wake();
+            });
             let ran = daemon.run(&stop);
             apeiron_daemon::otel::flush();
             ran.map_err(daemon_error)?;
@@ -5822,15 +5826,64 @@ fn write_line(args: std::fmt::Arguments<'_>) {
     if caught.is_some() {
         return;
     }
-    let mut stdout = std::io::stdout().lock();
-    if let Err(e) = stdout
-        .write_fmt(args)
-        .and_then(|()| stdout.write_all(b"\n"))
-    {
+    let full = BUFFERED.with(|b| {
+        b.borrow_mut().as_mut().map(|buf| {
+            let _ = buf.write_fmt(args);
+            buf.push(b'\n');
+            // Not only at the end, so that `| head` ends a long listing early.
+            if buf.len() >= BUFFER {
+                std::mem::take(buf)
+            } else {
+                Vec::new()
+            }
+        })
+    });
+    match full {
+        Some(full) if full.is_empty() => {}
+        Some(full) => print_or_exit(|out| out.write_all(&full)),
+        None => print_or_exit(|out| {
+            out.write_fmt(args)?;
+            out.write_all(b"\n")
+        }),
+    }
+}
+
+/// Writes to standard output; if the reader went away, the program ends.
+fn print_or_exit(write: impl FnOnce(&mut std::io::StdoutLock<'_>) -> std::io::Result<()>) {
+    if let Err(e) = write(&mut std::io::stdout().lock()) {
         if e.kind() != std::io::ErrorKind::BrokenPipe {
             eprintln!("error: cannot write output: {e}");
         }
         std::process::exit(0);
+    }
+}
+
+const BUFFER: usize = 64 * 1024;
+
+thread_local! {
+    /// The lines of a result on their way to a file or a pipe, where each
+    /// line would otherwise be a system call.
+    static BUFFERED: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Gathers printed lines until it is dropped, also by a panic. Only for the
+/// time of one result: a command that prints and then waits, such as `web`,
+/// must be heard at once.
+struct Buffered;
+
+impl Buffered {
+    fn start() -> Self {
+        BUFFERED.with(|b| *b.borrow_mut() = Some(Vec::with_capacity(BUFFER)));
+        Buffered
+    }
+}
+
+impl Drop for Buffered {
+    fn drop(&mut self) {
+        let rest = BUFFERED.with(|b| b.borrow_mut().take()).unwrap_or_default();
+        if !rest.is_empty() {
+            print_or_exit(|out| out.write_all(&rest));
+        }
     }
 }
 
@@ -5841,6 +5894,7 @@ struct Output {
 impl Output {
     /// Prints `value` as JSON, or calls `human` to print it for people.
     fn result<T: Serialize>(&self, value: &T, human: impl FnOnce(&T)) {
+        let _buffered = (!std::io::stdout().is_terminal()).then(Buffered::start);
         if self.json {
             self.json_value(value);
         } else {
@@ -6076,4 +6130,71 @@ fn run_review(repo: &Repository, out: &Output, command: ReviewCommand) -> Result
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::{Command, Stdio};
+
+    const LINES: usize = 20_000;
+
+    /// Prints a result into a pipe, in a process of its own.
+    #[test]
+    fn printed_by_the_child() {
+        let Some(how) = std::env::var_os("APEIRON_OUTPUT_CHILD") else {
+            return;
+        };
+        Output { json: false }.result(&(), |()| {
+            for i in 0..LINES {
+                say!("line {i}");
+            }
+            assert_ne!(how, "panic", "in the middle of a result");
+        });
+        say!("after");
+    }
+
+    fn child(how: &str) -> std::process::Child {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["output_tests::printed_by_the_child", "--exact"])
+            .arg("--nocapture")
+            .env("APEIRON_OUTPUT_CHILD", how)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_result_is_whole_and_in_order_also_when_it_fails() {
+        for how in ["whole", "panic"] {
+            let mut child = child(how);
+            let mut text = String::new();
+            let mut out = child.stdout.take().unwrap();
+            out.read_to_string(&mut text).unwrap();
+            assert_eq!(child.wait().unwrap().success(), how == "whole");
+            let expected: String = (0..LINES).map(|i| format!("line {i}\n")).collect();
+            let at = text.find("line 0\n").unwrap();
+            assert!(
+                text[at..].starts_with(&expected),
+                "{how}: lines are missing"
+            );
+            let rest = &text[at + expected.len()..];
+            assert_eq!(rest.starts_with("after\n"), how == "whole");
+        }
+    }
+
+    #[test]
+    fn a_closed_pipe_ends_it_quietly() {
+        let mut child = child("closed");
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while line != "line 0\n" {
+            line.clear();
+            assert_ne!(out.read_line(&mut line).unwrap(), 0);
+        }
+        drop(out);
+        assert_eq!(child.wait().unwrap().code(), Some(0));
+    }
 }

@@ -289,20 +289,20 @@ impl Picker {
             lines.push(Line::styled(e.clone(), Tone::Bad.style()));
         }
         let first = lines.len();
-        let mut rows = vec![
-            format!("✓ {}", w.get("choose_this")),
-            format!("↑ {}", w.get("up")),
-        ];
-        rows.extend(self.folders.iter().map(|n| format!("📁 {n}")));
+        let row = |i: usize| match i {
+            0 => format!("✓ {}", w.get("choose_this")),
+            1 => format!("↑ {}", w.get("up")),
+            i => format!("📁 {}", self.folders[i - 2]),
+        };
         let room = (inner.height as usize).saturating_sub(first).max(1);
         let top = self.chosen.saturating_sub(room - 1);
-        for (i, r) in rows.iter().enumerate().skip(top).take(room) {
+        for i in top..self.rows().min(top + room) {
             let style = if i == self.chosen {
                 Style::default().add_modifier(Modifier::REVERSED)
             } else {
                 Style::default()
             };
-            lines.push(Line::styled(r.clone(), style));
+            lines.push(Line::styled(row(i), style));
         }
         f.render_widget(Paragraph::new(lines), inner);
     }
@@ -345,6 +345,64 @@ pub struct Page {
     pub job: Option<Running>,
     confirm: Option<(String, Act)>,
     picker: Option<Picker>,
+    /// Where the items are at the width last drawn.
+    laid: Option<Laid>,
+}
+
+/// Where each item is, worked out once for the items and a width: a table
+/// or a diff can have many thousands of lines, and only a screenful is drawn.
+struct Laid {
+    width: usize,
+    /// The first line of each item, and after them the number of lines.
+    starts: Vec<usize>,
+    /// The column widths of each table, by its first item.
+    tables: Vec<(usize, Vec<usize>)>,
+}
+
+impl Laid {
+    fn new(items: &[Item], width: usize) -> Self {
+        let mut starts = Vec::with_capacity(items.len() + 1);
+        let mut tables = Vec::new();
+        let mut line = 0;
+        for (i, item) in items.iter().enumerate() {
+            starts.push(line);
+            line += match item {
+                // With an empty line above, except at the top.
+                Item::Heading(_) => 1 + usize::from(line > 0),
+                Item::Text(s, _) => wrap(s, width).len(),
+                Item::Pre(lines) => lines.len(),
+                Item::Input(_) => 2,
+                Item::Row { .. } => {
+                    // A table: the rows that follow each other.
+                    let is_row = |i: &Item| matches!(i, Item::Row { .. });
+                    if i == 0 || !is_row(&items[i - 1]) {
+                        let rows = items[i..].iter().take_while(|i| is_row(i)).count();
+                        tables.push((i, column_widths(&items[i..i + rows], width)));
+                    }
+                    1
+                }
+                Item::Gap | Item::Check { .. } | Item::Select { .. } | Item::Buttons(_) => 1,
+            };
+        }
+        starts.push(line);
+        Laid {
+            width,
+            starts,
+            tables,
+        }
+    }
+
+    fn height(&self) -> usize {
+        self.starts.last().copied().unwrap_or(0)
+    }
+
+    /// The column widths of the table the row `item` is in.
+    fn columns(&self, item: usize) -> &[usize] {
+        let after = self.tables.partition_point(|(first, _)| *first <= item);
+        after
+            .checked_sub(1)
+            .map_or(&[], |table| self.tables[table].1.as_slice())
+    }
 }
 
 impl Page {
@@ -397,6 +455,7 @@ impl Page {
     pub fn show(&mut self, items: Vec<Item>) {
         let was = self.items.get(self.focus).and_then(identity);
         self.items = items;
+        self.laid = None;
         if let Some(n) = was.and_then(|was| {
             self.items
                 .iter()
@@ -624,10 +683,15 @@ impl Page {
         } else {
             (area, None)
         };
-        let (lines, focused) = self.lines(body.width as usize, w);
+        let width = (body.width as usize).max(10);
+        let laid = match self.laid.take() {
+            Some(laid) if laid.width == width => laid,
+            _ => Laid::new(&self.items, width),
+        };
         let height = body.height as usize;
         if self.follow {
-            if let Some((start, end)) = focused {
+            if self.items.get(self.focus).is_some_and(Item::focusable) {
+                let (start, end) = (laid.starts[self.focus], laid.starts[self.focus + 1]);
                 if start < self.scroll {
                     self.scroll = start;
                 } else if end > self.scroll + height {
@@ -636,9 +700,9 @@ impl Page {
             }
             self.follow = false;
         }
-        self.scroll = self.scroll.min(lines.len().saturating_sub(height));
-        let shown: Vec<Line> = lines.into_iter().skip(self.scroll).take(height).collect();
-        f.render_widget(Paragraph::new(shown), body);
+        self.scroll = self.scroll.min(laid.height().saturating_sub(height));
+        f.render_widget(Paragraph::new(self.visible(&laid, height, w)), body);
+        self.laid = Some(laid);
         if let (Some(rect), Some(running)) = (progress, &self.job) {
             draw_progress(f, rect, &running.job.progress(), w);
         }
@@ -660,127 +724,113 @@ impl Page {
         }
     }
 
-    /// Every line of the items at `width`, and where the focused item is.
-    fn lines(&self, width: usize, w: &Words) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
-        let width = width.max(10);
-        let reversed = Style::default().add_modifier(Modifier::REVERSED);
-        let mut out: Vec<Line<'static>> = Vec::new();
-        let mut focused = None;
-        let mut i = 0;
-        while i < self.items.len() {
-            let start = out.len();
-            let is_focus = i == self.focus && self.items[i].focusable();
+    /// The lines on a screen of `height` lines, from the scroll position on.
+    fn visible(&self, laid: &Laid, height: usize, w: &Words) -> Vec<Line<'static>> {
+        let end = self.scroll + height;
+        let mut out = Vec::with_capacity(height);
+        let first = laid.starts[..self.items.len()].partition_point(|s| *s <= self.scroll);
+        for i in first.saturating_sub(1)..self.items.len() {
+            let start = laid.starts[i];
+            if start >= end {
+                break;
+            }
+            let above = self.scroll.saturating_sub(start);
+            let room = height - out.len();
             match &self.items[i] {
-                Item::Heading(s) => {
-                    if !out.is_empty() {
-                        out.push(Line::default());
-                    }
-                    out.push(Line::styled(
-                        s.clone(),
-                        Style::default().add_modifier(Modifier::BOLD),
+                // One item can be a whole diff.
+                Item::Pre(lines) => out.extend(lines.iter().skip(above).take(room).cloned()),
+                _ => out.extend(self.lines(i, laid, w).into_iter().skip(above).take(room)),
+            }
+        }
+        out
+    }
+
+    /// The lines of one item, as many as [`Laid::new`] counts.
+    fn lines(&self, i: usize, laid: &Laid, w: &Words) -> Vec<Line<'static>> {
+        let width = laid.width;
+        let reversed = Style::default().add_modifier(Modifier::REVERSED);
+        let is_focus = i == self.focus && self.items[i].focusable();
+        match &self.items[i] {
+            Item::Heading(s) => {
+                let heading =
+                    Line::styled(s.clone(), Style::default().add_modifier(Modifier::BOLD));
+                if laid.starts[i] > 0 {
+                    vec![Line::default(), heading]
+                } else {
+                    vec![heading]
+                }
+            }
+            Item::Text(s, tone) => wrap(s, width)
+                .into_iter()
+                .map(|l| Line::styled(l, tone.style()))
+                .collect(),
+            Item::Pre(lines) => lines.clone(),
+            Item::Gap => vec![Line::default()],
+            Item::Input(input) => {
+                let mut label = vec![Span::raw(input.label.clone())];
+                if let Some(h) = &input.hint {
+                    label.push(Span::styled(format!(" — {h}"), Tone::Muted.style()));
+                }
+                if input.folder {
+                    label.push(Span::styled(
+                        format!(" ({})", w.get("tui_folder_key")),
+                        Tone::Muted.style(),
                     ));
                 }
-                Item::Text(s, tone) => {
-                    for l in wrap(s, width) {
-                        out.push(Line::styled(l, tone.style()));
-                    }
+                let value = self.value(input.id);
+                let shown = if input.secret {
+                    "•".repeat(value.chars().count())
+                } else {
+                    value
+                };
+                let shown = tail(&shown, width.saturating_sub(4));
+                let style = if is_focus {
+                    reversed
+                } else {
+                    Style::default().add_modifier(Modifier::UNDERLINED)
+                };
+                let mut field = vec![Span::raw("› "), Span::styled(shown, style)];
+                if is_focus {
+                    field.push(Span::styled(" ", reversed));
                 }
-                Item::Pre(lines) => out.extend(lines.iter().cloned()),
-                Item::Gap => out.push(Line::default()),
-                Item::Input(input) => {
-                    let mut label = vec![Span::raw(input.label.clone())];
-                    if let Some(h) = &input.hint {
-                        label.push(Span::styled(format!(" — {h}"), Tone::Muted.style()));
-                    }
-                    if input.folder {
-                        label.push(Span::styled(
-                            format!(" ({})", w.get("tui_folder_key")),
-                            Tone::Muted.style(),
-                        ));
-                    }
-                    out.push(Line::from(label));
-                    let value = self.value(input.id);
-                    let shown = if input.secret {
-                        "•".repeat(value.chars().count())
-                    } else {
-                        value
-                    };
-                    let shown = tail(&shown, width.saturating_sub(4));
-                    let style = if is_focus {
+                vec![Line::from(label), Line::from(field)]
+            }
+            Item::Check { id, label } => {
+                let mark = if self.checked(id) { "[x]" } else { "[ ]" };
+                let style = if is_focus { reversed } else { Style::default() };
+                vec![Line::styled(format!("{mark} {label}"), style)]
+            }
+            Item::Select { id, label, options } => {
+                let n = self.choices.get(id).copied().unwrap_or(0);
+                let shown = options.get(n).map(|o| o.0.clone()).unwrap_or_default();
+                let style = if is_focus { reversed } else { Style::default() };
+                vec![Line::from(vec![
+                    Span::raw(format!("{label}: ")),
+                    Span::styled(format!("‹ {shown} ›"), style),
+                ])]
+            }
+            Item::Buttons(buttons) => {
+                let mut spans = Vec::new();
+                for (n, b) in buttons.iter().enumerate() {
+                    let style = if is_focus && n == self.button {
                         reversed
                     } else {
-                        Style::default().add_modifier(Modifier::UNDERLINED)
+                        Style::default().add_modifier(Modifier::BOLD)
                     };
-                    let mut field = vec![Span::raw("› "), Span::styled(shown, style)];
-                    if is_focus {
-                        field.push(Span::styled(" ", reversed));
-                    }
-                    out.push(Line::from(field));
+                    spans.push(Span::styled(format!("[{}] {}", b.key, b.label), style));
+                    spans.push(Span::raw("  "));
                 }
-                Item::Check { id, label } => {
-                    let mark = if self.checked(id) { "[x]" } else { "[ ]" };
-                    let style = if is_focus { reversed } else { Style::default() };
-                    out.push(Line::styled(format!("{mark} {label}"), style));
-                }
-                Item::Select { id, label, options } => {
-                    let n = self.choices.get(id).copied().unwrap_or(0);
-                    let shown = options.get(n).map(|o| o.0.clone()).unwrap_or_default();
-                    let style = if is_focus { reversed } else { Style::default() };
-                    out.push(Line::from(vec![
-                        Span::raw(format!("{label}: ")),
-                        Span::styled(format!("‹ {shown} ›"), style),
-                    ]));
-                }
-                Item::Buttons(buttons) => {
-                    let mut spans = Vec::new();
-                    for (n, b) in buttons.iter().enumerate() {
-                        let style = if is_focus && n == self.button {
-                            reversed
-                        } else {
-                            Style::default().add_modifier(Modifier::BOLD)
-                        };
-                        spans.push(Span::styled(format!("[{}] {}", b.key, b.label), style));
-                        spans.push(Span::raw("  "));
-                    }
-                    out.push(Line::from(spans));
-                }
-                Item::Row { .. } => {
-                    // A table: the rows that follow each other.
-                    let end = (i..self.items.len())
-                        .find(|&j| !matches!(self.items[j], Item::Row { .. }))
-                        .unwrap_or(self.items.len());
-                    let widths = column_widths(&self.items[i..end], width);
-                    for j in i..end {
-                        let Item::Row {
-                            cells,
-                            tone,
-                            buttons,
-                        } = &self.items[j]
-                        else {
-                            continue;
-                        };
-                        if j == self.focus && !buttons.is_empty() {
-                            focused = Some((out.len(), out.len() + 1));
-                        }
-                        out.push(row_line(
-                            cells,
-                            buttons,
-                            &widths,
-                            *tone,
-                            j == self.focus,
-                            width,
-                        ));
-                    }
-                    i = end;
-                    continue;
-                }
+                vec![Line::from(spans)]
             }
-            if is_focus {
-                focused = Some((start, out.len()));
+            Item::Row {
+                cells,
+                tone,
+                buttons,
+            } => {
+                let columns = laid.columns(i);
+                vec![row_line(cells, buttons, columns, *tone, is_focus, width)]
             }
-            i += 1;
         }
-        (out, focused)
     }
 }
 
@@ -1006,6 +1056,42 @@ mod tests {
         assert_eq!(wrap("a\nb", 10), ["a", "b"]);
         assert_eq!(cut("abcdef", 4), "abc…");
         assert_eq!(tail("abcdef", 4), "…def");
+    }
+
+    #[test]
+    fn any_part_of_a_screen_is_drawn_like_the_whole() {
+        let words = Words::new("en");
+        let cells = |n: usize| vec!["x".repeat(n % 7 + 1), format!("row {n}")];
+        let mut items = vec![
+            Item::Heading("top".into()),
+            text("several words that wrap at a small width"),
+            Item::Pre(Vec::new()),
+            Item::Input(input("a", "A")),
+        ];
+        items.extend((0..40).map(|n| row(cells(n), vec![button('o', "Open", act_on("o", n))])));
+        items.push(Item::Heading("second".into()));
+        items.push(Item::Pre(
+            (0..30).map(|n| Line::raw(format!("diff {n}"))).collect(),
+        ));
+        items.push(Item::Gap);
+        // A table of its own, with widths of its own.
+        items.push(row(vec!["a very wide cell".into(), "z".into()], Vec::new()));
+        items.push(Item::Buttons(vec![button('g', "Go", act("go"))]));
+        let mut page = Page::default();
+        page.show(items);
+        for width in [12, 30, 80] {
+            let laid = Laid::new(&page.items, width);
+            page.scroll = 0;
+            let whole = page.visible(&laid, laid.height(), &words);
+            assert_eq!(whole.len(), laid.height());
+            for height in [1, 7, 25] {
+                for scroll in 0..whole.len() {
+                    page.scroll = scroll;
+                    let end = whole.len().min(scroll + height);
+                    assert_eq!(page.visible(&laid, height, &words), whole[scroll..end]);
+                }
+            }
+        }
     }
 
     #[test]

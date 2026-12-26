@@ -36,7 +36,7 @@ Refs under `apeiron/` and `folder/` belong to Apeiron itself and are not shown. 
 
 ## 3. How it works
 
-The mount uses only the public API ([API.md](API.md)): the refs, the history of each ref and the listing of each folder come from `refs`, `log` and `list`, and a file is read from any offset with `FileReader::read_at`, so a program that reads a few bytes from the middle of a large file fetches only the chunks it needs. Every chunk is checked against its id as it is read, as in a restore. A snapshot never changes, so its listings are kept for as long as the repository is mounted and the system may keep its pages for an hour; the folders of refs are read again after a second.
+The mount uses only the public API ([API.md](API.md)): the refs, the history of each ref and the listing of each folder come from `refs`, `log` and `list`, and a file is read from any offset with `FileReader::read_at`, so a program that reads a few bytes from the middle of a large file fetches only the chunks it needs. Every chunk is checked against its id as it is read, as in a restore. A snapshot never changes, so the listings used last are kept (100,000 entries together) and the system may keep its pages for an hour; the folders of refs are read again after a second.
 
 How the files reach the system differs.
 

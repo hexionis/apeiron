@@ -7,6 +7,7 @@ use apeiron_core::{
     EntryKind, ObjectId, ObjectWriter, Repository, Snapshot, Time, Tree, TreeEntry,
 };
 use gix::ObjectId as GitId;
+use gix::odb::pack::cache::lru::MemoryCappedHashmap;
 
 use crate::lfs;
 use crate::raw::{self, GITLINK_MODE, LINK_MODE, TREE_MODE};
@@ -18,6 +19,11 @@ use crate::{
 /// Commits stored per batch; each batch is made durable on its own, so an
 /// interrupted import keeps most of its work.
 const BATCH: usize = 1000;
+
+/// Memory for objects of packs already decoded. Without it every object is
+/// decoded from the start of its chain of deltas, and the next one, usually
+/// a delta of the same chain, from the start again.
+const PACK_CACHE: usize = 32 * 1024 * 1024;
 
 /// What a ref of the Git repository names.
 #[derive(Clone)]
@@ -37,7 +43,9 @@ pub fn import(
     on_object: OnObject<'_>,
 ) -> Result<ImportReport> {
     apeiron_core::validate_ref_name(prefix)?;
-    let git = open_git(path)?;
+    let mut git = open_git(path)?;
+    git.objects
+        .set_pack_cache(|| Box::new(MemoryCappedHashmap::new(PACK_CACHE)));
     let mut report = ImportReport::default();
     let wanted = wanted_refs(&git, path, prefix, &mut report)?;
 

@@ -36,7 +36,7 @@ Mounted at /home/user/backups; press Ctrl+C or unmount it to stop
 
 ## 3. Nasıl çalışır
 
-Bağlama yalnızca herkese açık API'yi kullanır ([API.tr.md](API.tr.md)): ref'ler, her ref'in geçmişi ve her klasörün listesi `refs`, `log` ve `list`'ten gelir; bir dosya `FileReader::read_at` ile herhangi bir konumdan okunur, böylece büyük bir dosyanın ortasından birkaç bayt okuyan bir program yalnızca gereken chunk'ları getirir. Her chunk, geri yüklemede olduğu gibi okunurken kimliğine karşı denetlenir. Bir snapshot asla değişmez; bu yüzden listeleri depo bağlı kaldıkça tutulur ve sistem sayfalarını bir saat tutabilir; ref klasörleri bir saniye sonra yeniden okunur.
+Bağlama yalnızca herkese açık API'yi kullanır ([API.tr.md](API.tr.md)): ref'ler, her ref'in geçmişi ve her klasörün listesi `refs`, `log` ve `list`'ten gelir; bir dosya `FileReader::read_at` ile herhangi bir konumdan okunur, böylece büyük bir dosyanın ortasından birkaç bayt okuyan bir program yalnızca gereken chunk'ları getirir. Her chunk, geri yüklemede olduğu gibi okunurken kimliğine karşı denetlenir. Bir snapshot asla değişmez; bu yüzden en son kullanılan listeler tutulur (toplam 100.000 girdi) ve sistem sayfalarını bir saat tutabilir; ref klasörleri bir saniye sonra yeniden okunur.
 
 Dosyaların sisteme nasıl ulaştığı değişir.
 

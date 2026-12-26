@@ -27,7 +27,7 @@ use tokio::runtime::Runtime;
 
 use crate::cache::Cached;
 use crate::inodes::Inodes;
-use crate::tree::{Child, Node};
+use crate::tree::{Child, Children, Node};
 
 /// The path the server exports, as `mount` shows it.
 pub(crate) const EXPORT: &str = "/apeiron";
@@ -121,7 +121,7 @@ impl Shared {
 /// The entries of a folder that are still to be sent.
 struct Entries {
     shared: Arc<Shared>,
-    children: Arc<Vec<Child>>,
+    children: Children,
     next: usize,
 }
 
@@ -131,7 +131,7 @@ impl ReadDirPlusIterator<Handle> for Entries {
             return NextResult::Eof;
         };
         self.next += 1;
-        let number = self.shared.inodes.number(child);
+        let number = self.shared.inodes.number(&child);
         let handle = match self.shared.handle(number) {
             Ok(handle) => handle,
             Err(e) => return NextResult::Err(e),
@@ -139,12 +139,12 @@ impl ReadDirPlusIterator<Handle> for Entries {
         // The time of a folder of refs needs its listing; the client asks
         // for it when it looks into the folder.
         let attributes = match child.node {
-            Node::Snap { .. } => self.shared.attr(number, child).ok(),
+            Node::Snap { .. } => self.shared.attr(number, &child).ok(),
             _ => None,
         };
         NextResult::Ok(DirEntryPlus {
             fileid: number,
-            name: filename3::from(child.name.clone()),
+            name: filename3::from(child.name),
             cookie: self.next as u64,
             name_attributes: attributes,
             name_handle: Some(handle),
@@ -196,11 +196,8 @@ impl NfsReadFileSystem for Export {
                 return s.handle(number);
             }
             let (children, _) = s.cached.children(&parent.node).map_err(|e| status(&e))?;
-            let child = children
-                .iter()
-                .find(|c| c.name == name)
-                .ok_or(nfsstat3::NFS3ERR_NOENT)?;
-            s.handle(s.inodes.number(child))
+            let child = children.find(&name).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+            s.handle(s.inodes.number(&child))
         })
         .await
     }

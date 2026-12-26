@@ -11,7 +11,9 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-#[cfg(any(target_os = "macos", windows, test))]
+// FUSE has a handle for each open file and does not need the kept ones.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 mod cache;
 #[cfg(target_os = "linux")]
 mod fs;
@@ -31,7 +33,7 @@ mod windows;
 pub use fs::{Mounted, mount};
 #[cfg(target_os = "macos")]
 pub use macos::{Mounted, mount};
-pub use tree::{Node, Tree, snapshot_name};
+pub use tree::{Children, Node, Tree, snapshot_name};
 #[cfg(windows)]
 pub use windows::{Mounted, mount};
 

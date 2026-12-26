@@ -438,6 +438,9 @@ pub unsafe extern "C" fn apeiron_reader_open(
     })
 }
 
+// The most one call of `apeiron_reader_read` gives, about a chunk.
+const READ_MOST: usize = 1024 * 1024;
+
 /// Reads up to `capacity` bytes into `buffer` and writes how many to
 /// `out_read`; 0 means the end of the file. After a failure, every later
 /// read fails too: a file with a hole in it never looks whole.
@@ -464,7 +467,10 @@ pub unsafe extern "C" fn apeiron_reader_read(
         // SAFETY: the caller passes a live handle or null.
         let reader = unsafe { reader.as_mut() }.ok_or_else(|| invalid("reader is NULL"))?;
         // SAFETY: the caller passes `capacity` writable bytes at `buffer`.
-        // They are cleared first, so no uninitialized byte is ever read.
+        // They are cleared first, so no uninitialized byte is ever read; no
+        // more of them than one call fills, so that a large buffer is not
+        // cleared again for every piece of the file.
+        let capacity = capacity.min(READ_MOST);
         let buffer = unsafe {
             ptr::write_bytes(buffer, 0, capacity);
             std::slice::from_raw_parts_mut(buffer, capacity)

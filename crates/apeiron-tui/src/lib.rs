@@ -216,6 +216,19 @@ struct Shown {
     failed: Option<String>,
 }
 
+/// Data to be read, which can take a while: [`App::tick`] does it, so that
+/// the screen can say so first.
+enum Load {
+    /// The data of the screen shown, again.
+    Again,
+    /// A screen over the one shown.
+    Push(Box<dyn Screen>),
+    /// A screen of the menu.
+    Nav(Nav),
+    /// The screen below the one shown.
+    Back,
+}
+
 /// The terminal interface's state; drawn and driven by keys.
 pub struct App {
     cx: Ctx,
@@ -225,12 +238,17 @@ pub struct App {
     quit: bool,
     /// Text waiting to be edited in the user's editor.
     edit: Option<String>,
+    load: Option<Load>,
 }
 
 impl App {
+    /// Shows its first screen after the first [`App::tick`].
     pub fn new(options: Options) -> Self {
-        let opened = options.repo.is_some();
-        let mut app = App {
+        let first = match options.repo {
+            Some(_) => Nav::Overview,
+            None => Nav::None,
+        };
+        App {
             cx: Ctx {
                 w: words::Words::new(&options.lang),
                 repo: options.repo,
@@ -242,18 +260,23 @@ impl App {
             menu: None,
             quit: false,
             edit: None,
-        };
-        if opened {
-            app.root(Box::new(screens::Overview::default()));
-        } else {
-            app.root(Box::new(screens::Start::default()));
+            load: Some(Load::Nav(first)),
         }
-        app
     }
 
     /// Whether the program should end.
     pub fn done(&self) -> bool {
         self.quit
+    }
+
+    /// Whether the next [`App::tick`] reads the data of a screen.
+    fn loading(&self) -> bool {
+        self.load.is_some()
+    }
+
+    /// Whether a long operation runs, whose progress is drawn.
+    fn busy(&self) -> bool {
+        self.stack.last().is_some_and(|s| s.page.job.is_some())
     }
 
     fn navs(&self) -> Vec<Nav> {
@@ -297,7 +320,6 @@ impl App {
     }
 
     fn open_nav(&mut self, nav: Nav) {
-        self.menu = None;
         let screen: Box<dyn Screen> = match nav {
             Nav::Overview => Box::new(screens::Overview::default()),
             Nav::Backup => Box::new(screens::Backup::new("", "")),
@@ -320,16 +342,11 @@ impl App {
     fn step(&mut self, step: Step) {
         match step {
             Step::Stay => {}
-            Step::Reload => {
-                if let Some(top) = self.stack.last_mut() {
-                    top.failed = top.screen.load(&self.cx).err().map(|e| self.cx.error(&e));
-                }
-            }
-            Step::Push(screen) => {
-                let shown = self.shown(screen);
-                self.stack.push(shown);
-            }
-            Step::Opened => self.open_nav(Nav::Overview),
+            // The items stay as they are until the data they are made of is
+            // there.
+            Step::Reload => return self.load = Some(Load::Again),
+            Step::Push(screen) => return self.load = Some(Load::Push(screen)),
+            Step::Opened => return self.load = Some(Load::Nav(Nav::Overview)),
             Step::Edit(text) => self.edit = Some(text),
         }
         if let Some(top) = self.stack.last_mut() {
@@ -337,20 +354,34 @@ impl App {
         }
     }
 
+    fn load(&mut self, load: Load) {
+        match load {
+            Load::Again => {}
+            Load::Push(screen) => {
+                let shown = self.shown(screen);
+                return self.stack.push(shown);
+            }
+            Load::Nav(nav) => return self.open_nav(nav),
+            Load::Back => {
+                self.stack.pop();
+            }
+        }
+        if let Some(top) = self.stack.last_mut() {
+            top.failed = top.screen.load(&self.cx).err().map(|e| self.cx.error(&e));
+            rebuild(top, &self.cx);
+        }
+    }
+
     fn back(&mut self) {
         if self.stack.len() > 1 {
-            self.stack.pop();
-            if let Some(top) = self.stack.last_mut() {
-                top.failed = top.screen.load(&self.cx).err().map(|e| self.cx.error(&e));
-                rebuild(top, &self.cx);
-            }
+            self.load = Some(Load::Back);
         } else if self.cx.repo.is_some() {
             let nav = self.stack.last().map_or(Nav::Overview, |s| s.screen.nav());
             self.menu = Some(self.navs().iter().position(|n| *n == nav).unwrap_or(0));
         }
     }
 
-    /// Handles one key press.
+    /// Handles one key press; [`App::tick`] is to follow it.
     pub fn key(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press {
             return;
@@ -367,7 +398,10 @@ impl App {
             match key.code {
                 KeyCode::Up | KeyCode::BackTab => self.menu = Some(chosen.saturating_sub(1)),
                 KeyCode::Down | KeyCode::Tab => self.menu = Some((chosen + 1).min(navs.len() - 1)),
-                KeyCode::Enter | KeyCode::Right => self.open_nav(navs[chosen]),
+                KeyCode::Enter | KeyCode::Right => {
+                    self.menu = None;
+                    self.load = Some(Load::Nav(navs[chosen]));
+                }
                 KeyCode::Esc => self.menu = None,
                 KeyCode::Char('q') => self.quit = true,
                 _ => {}
@@ -391,15 +425,23 @@ impl App {
         }
     }
 
-    /// Collects a finished job; called between keys.
-    pub fn tick(&mut self) {
-        let Some(top) = self.stack.last_mut() else {
-            return;
-        };
-        if let Some((id, result)) = top.page.finished() {
-            let step = top.screen.done(id, result, &mut top.page, &mut self.cx);
-            self.step(step);
+    /// Reads what a screen waits for and collects a finished job; called
+    /// between keys. Returns whether something changed.
+    pub fn tick(&mut self) -> bool {
+        let load = self.load.take();
+        let loaded = load.is_some();
+        if let Some(load) = load {
+            self.load(load);
         }
+        let Some(top) = self.stack.last_mut() else {
+            return loaded;
+        };
+        let Some((id, result)) = top.page.finished() else {
+            return loaded;
+        };
+        let step = top.screen.done(id, result, &mut top.page, &mut self.cx);
+        self.step(step);
+        true
     }
 
     /// Text a screen wants edited; the caller runs the editor.
@@ -469,7 +511,11 @@ impl App {
                 top.page.draw(f, inner, w);
             }
         }
-        let keys = if self.menu.is_some() {
+        // In the bottom line, so that a screen that is there at once does not
+        // flicker.
+        let keys = if self.loading() {
+            w.get("loading")
+        } else if self.menu.is_some() {
             w.get("tui_keys_menu")
         } else {
             w.get("tui_keys")
@@ -506,21 +552,45 @@ pub fn run(options: Options) -> io::Result<()> {
     result
 }
 
+/// How long to wait for a key: a running job is drawn as it goes on. Without
+/// one nothing changes by itself.
+fn patience(app: &App) -> Duration {
+    if app.busy() {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_secs(1)
+    }
+}
+
 fn drive(app: &mut App, terminal: &mut DefaultTerminal) -> io::Result<()> {
+    let mut changed = true;
     while !app.done() {
-        terminal.draw(|f| app.draw(f))?;
-        if event::poll(Duration::from_millis(100))?
-            && let Event::Key(key) = event::read()?
-        {
-            app.key(key);
+        if changed || app.busy() || app.loading() {
+            terminal.draw(|f| app.draw(f))?;
         }
-        app.tick();
+        changed = false;
+        if !app.loading() && event::poll(patience(app))? {
+            match event::read()? {
+                Event::Key(key) => app.key(key),
+                // Drawing again fits the screen to the new size.
+                Event::Resize(..) => {}
+                _ => continue,
+            }
+            changed = true;
+            // What the key asks for is read in the next round, after the
+            // screen says that it is loading.
+            if app.loading() {
+                continue;
+            }
+        }
+        changed |= app.tick();
         if let Some(text) = app.take_edit() {
             ratatui::restore();
             let edited = edit(&text);
             *terminal = ratatui::init();
             terminal.clear()?;
             app.edited(edited);
+            changed = true;
         }
     }
     Ok(())
@@ -557,4 +627,56 @@ fn edit(text: &str) -> io::Result<String> {
     });
     let _ = std::fs::remove_file(&file);
     read
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apeiron::BackupRequest;
+
+    #[test]
+    fn only_what_changed_is_drawn_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("a.txt"), "one").unwrap();
+        let repo = Repository::init(dir.path().join("repo")).unwrap();
+        repo.backup(BackupRequest::new(&src, "main"))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let mut app = App::new(Options {
+            repo: Some(repo),
+            memory: None,
+            schedule: None,
+            plugins: Some(dir.path().join("plugins")),
+            lang: "en".to_owned(),
+        });
+        let press = |app: &mut App, code| app.key(KeyEvent::new(code, KeyModifiers::NONE));
+        assert!(app.loading());
+        assert!(app.tick(), "the first screen");
+        assert!(!app.loading() && !app.tick(), "idle");
+        assert_eq!(patience(&app), Duration::from_secs(1));
+
+        // A screen of the menu is read by the tick after the key.
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.loading());
+        assert!(app.tick() && !app.loading());
+
+        // A job is drawn as it runs, and once more when it ends.
+        press(&mut app, KeyCode::Char('g'));
+        assert!(app.busy());
+        assert_eq!(patience(&app), Duration::from_millis(100));
+        while !app.tick() {
+            assert!(app.busy(), "it ended unseen");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        while app.loading() {
+            app.tick();
+        }
+        assert!(!app.busy() && !app.tick());
+    }
 }

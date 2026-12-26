@@ -4,6 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use apeiron::{
@@ -26,6 +27,12 @@ use crate::{Error, IoContext, Result};
 /// clock that jumped.
 const MAX_SLEEP: SignedDuration = SignedDuration::from_mins(1);
 const LOG_LIMIT: u64 = 1024 * 1024;
+/// The longest single wait. It is short enough to see a changed folder in
+/// time (`on_change` is at least five seconds) and, after the computer slept,
+/// that a job became due: a wait does not count that time.
+const TICK: Duration = Duration::from_secs(1);
+/// How often `stop` is looked at when nobody has a [`Waker`] to tell of it.
+const POLL: Duration = Duration::from_millis(200);
 
 /// Where the jobs file and the state live.
 #[derive(Clone, Debug)]
@@ -130,11 +137,36 @@ pub fn status(paths: &Paths) -> Result<Vec<JobStatus>> {
         .collect())
 }
 
+/// Ends the wait of [`Daemon::run`]: call [`Waker::wake`] after setting its
+/// `stop`, and it stops at once.
+#[derive(Clone, Debug, Default)]
+pub struct Waker(Arc<(Mutex<bool>, Condvar)>);
+
+impl Waker {
+    pub fn wake(&self) {
+        let (woken, wait) = &*self.0;
+        *woken.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        wait.notify_all();
+    }
+
+    /// Waits until it is woken, at most `limit`; a wake before the wait
+    /// counts too.
+    fn wait(&self, limit: Duration) {
+        let (woken, wait) = &*self.0;
+        let woken = woken.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut woken, _) = wait
+            .wait_timeout_while(woken, limit, |woken| !*woken)
+            .unwrap_or_else(PoisonError::into_inner);
+        *woken = false;
+    }
+}
+
 /// The running daemon; only one per state folder.
 #[derive(Debug)]
 pub struct Daemon {
     paths: Paths,
     _lock: File,
+    waker: Option<Waker>,
     /// Shows a desktop notification when a job starts failing.
     notify: bool,
 }
@@ -158,6 +190,7 @@ impl Daemon {
         Ok(Daemon {
             paths,
             _lock: lock,
+            waker: None,
             notify: false,
         })
     }
@@ -167,6 +200,20 @@ impl Daemon {
     pub fn notify_failures(mut self, on: bool) -> Self {
         self.notify = on;
         self
+    }
+
+    /// What wakes [`Daemon::run`] once its `stop` is set. Without one, `run`
+    /// looks at `stop` five times a second.
+    pub fn waker(&mut self) -> Waker {
+        self.waker.get_or_insert_default().clone()
+    }
+
+    /// Waits for at most `limit`, or until it is woken.
+    fn pause(&self, limit: Duration) {
+        match &self.waker {
+            Some(waker) => waker.wait(limit.min(TICK)),
+            None => std::thread::sleep(limit.min(POLL)),
+        }
     }
 
     /// Runs every job that is due now, one after another, and records each
@@ -363,11 +410,17 @@ impl Daemon {
                 .min()
                 .unwrap_or(Timestamp::MAX);
             let wake = next.min(now.saturating_add(MAX_SLEEP).unwrap_or(now));
-            while !stop.load(Ordering::Relaxed)
-                && Timestamp::now() < wake
-                && !watches.any_ready(Instant::now())
-            {
-                std::thread::sleep(Duration::from_millis(200));
+            while !stop.load(Ordering::Relaxed) {
+                // Not negative: a time that has passed is no duration.
+                let due = Duration::try_from(wake.duration_since(Timestamp::now()));
+                let quiet = watches.next_ready().map_or(Duration::MAX, |at| {
+                    at.saturating_duration_since(Instant::now())
+                });
+                let left = due.unwrap_or_default().min(quiet);
+                if left.is_zero() {
+                    break;
+                }
+                self.pause(left);
             }
         }
         self.log("stopped");
@@ -1091,6 +1144,72 @@ mod tests {
         daemon.run(&stop).unwrap();
         let log = fs::read_to_string(s.paths.log_file()).unwrap();
         assert!(log.contains("started with 3 jobs") && log.contains("stopped"));
+    }
+
+    #[test]
+    fn an_idle_run_is_woken_to_stop() {
+        let s = setup("");
+        for with_waker in [true, false] {
+            let mut daemon = Daemon::start(s.paths.clone()).unwrap();
+            let waker = with_waker.then(|| daemon.waker());
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = stop.clone();
+            let run = std::thread::spawn(move || daemon.run(&flag));
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!run.is_finished());
+            let asked = Instant::now();
+            stop.store(true, Ordering::Relaxed);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+            run.join().unwrap().unwrap();
+            assert!(asked.elapsed() < Duration::from_millis(700));
+        }
+        // A wake before the wait is not lost, and counts once.
+        let waker = Waker::default();
+        waker.wake();
+        let start = Instant::now();
+        waker.wait(Duration::from_secs(30));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        waker.wait(Duration::from_millis(50));
+        assert!(start.elapsed() >= Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_running_daemon_backs_up_a_changed_folder() {
+        let s = setup(
+            r#"
+            [job.docs]
+            repo = "ROOT/repo"
+            do = "backup"
+            folder = "ROOT/src"
+            every = "day"
+            on_change = "5s"
+        "#,
+        );
+        let mut daemon = Daemon::start(s.paths.clone()).unwrap();
+        let waker = daemon.waker();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let run = std::thread::spawn(move || daemon.run(&flag));
+        let backups = |count: usize| {
+            let end = Instant::now() + Duration::from_secs(60);
+            while fs::read_to_string(s.paths.log_file())
+                .unwrap_or_default()
+                .matches("docs ok:")
+                .count()
+                < count
+            {
+                assert!(Instant::now() < end, "no backup {count}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        backups(1);
+        fs::write(s.dir.path().join("src/b.txt"), b"more").unwrap();
+        backups(2);
+        stop.store(true, Ordering::Relaxed);
+        waker.wake();
+        run.join().unwrap().unwrap();
     }
 
     /// Accepts `count` requests on a free port of this computer and returns

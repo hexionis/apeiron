@@ -6,8 +6,9 @@
 //! spans under it, and a caller's W3C trace context puts them in its trace.
 
 use std::sync::OnceLock;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -87,9 +88,16 @@ enum Message {
     Flush(Sender<()>),
 }
 
-static SENDER: OnceLock<Option<Sender<Message>>> = OnceLock::new();
+/// Spans that wait to be sent; when a collector does not keep up, further
+/// ones are dropped rather than filling the memory.
+const WAITING: usize = 4096;
 
-fn sender() -> Option<&'static Sender<Message>> {
+static SENDER: OnceLock<Option<SyncSender<Message>>> = OnceLock::new();
+
+/// Spans dropped and not reported yet.
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+fn sender() -> Option<&'static SyncSender<Message>> {
     SENDER
         .get_or_init(|| {
             let endpoint = std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
@@ -101,7 +109,7 @@ fn sender() -> Option<&'static Sender<Message>> {
                         .filter(|e| !e.is_empty())
                         .map(|e| format!("{}/v1/traces", e.trim_end_matches('/')))
                 })?;
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(WAITING);
             std::thread::Builder::new()
                 .name("apeiron-otel".to_owned())
                 .spawn(move || export(&endpoint, &rx))
@@ -116,10 +124,16 @@ pub fn enabled() -> bool {
     sender().is_some()
 }
 
-/// Sends a span, when traces are on.
+/// Sends a span, when traces are on; never waits.
 pub fn record(span: Span) {
     if let Some(tx) = sender() {
-        let _ = tx.send(Message::Span(span));
+        offer(tx, span, &DROPPED);
+    }
+}
+
+fn offer(tx: &SyncSender<Message>, span: Span, dropped: &AtomicU64) {
+    if let Err(TrySendError::Full(_)) = tx.try_send(Message::Span(span)) {
+        dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -127,10 +141,18 @@ pub fn record(span: Span) {
 /// for a program that is about to end.
 pub fn flush() {
     if let Some(tx) = sender() {
+        let end = Instant::now() + Duration::from_secs(5);
         let (done, wait) = mpsc::channel();
-        if tx.send(Message::Flush(done)).is_ok() {
-            let _ = wait.recv_timeout(Duration::from_secs(5));
+        let mut message = Message::Flush(done);
+        // The queue can be full; `send` would wait for longer than we may.
+        while let Err(TrySendError::Full(back)) = tx.try_send(message) {
+            if Instant::now() >= end {
+                return;
+            }
+            message = back;
+            std::thread::sleep(Duration::from_millis(20));
         }
+        let _ = wait.recv_timeout(end.saturating_duration_since(Instant::now()));
     }
 }
 
@@ -229,6 +251,10 @@ fn export(endpoint: &str, rx: &Receiver<Message>) {
             eprintln!("OpenTelemetry: {e}");
         }
         batch.clear();
+        let dropped = DROPPED.swap(0, Ordering::Relaxed);
+        if dropped > 0 {
+            eprintln!("OpenTelemetry: {dropped} spans dropped; the collector is too slow");
+        }
     };
     // A batch goes out after two quiet seconds, once it holds 100 spans,
     // or when asked to flush.
@@ -285,6 +311,37 @@ mod tests {
             b["resourceSpans"][0]["resource"]["attributes"][0]["value"]["stringValue"],
             "apeiron"
         );
+    }
+
+    #[test]
+    fn a_full_queue_drops_spans_and_counts_them() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let dropped = AtomicU64::new(0);
+        let span = |name: &str| Span {
+            name: name.to_owned(),
+            start: UNIX_EPOCH,
+            end: UNIX_EPOCH,
+            error: None,
+            attributes: Vec::new(),
+            parent: None,
+            id: None,
+        };
+        for name in ["a", "b", "c", "d"] {
+            offer(&tx, span(name), &dropped);
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+        let kept: Vec<String> = rx
+            .try_iter()
+            .filter_map(|m| match m {
+                Message::Span(s) => Some(s.name),
+                Message::Flush(_) => None,
+            })
+            .collect();
+        assert_eq!(kept, ["a", "b"]);
+        // One whose exporter is gone is no news.
+        drop(rx);
+        offer(&tx, span("e"), &dropped);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
     }
 
     #[test]

@@ -18,10 +18,20 @@ struct Ui {
 
 impl Ui {
     fn new(options: Options) -> Self {
-        Ui {
+        let mut ui = Ui {
             app: App::new(options),
             terminal: Terminal::new(TestBackend::new(120, 50)).unwrap(),
-        }
+        };
+        // The first screen is read once the terminal says so.
+        assert!(ui.screen().contains('…'));
+        ui.app.tick();
+        ui
+    }
+
+    /// Gives back the text of the editor.
+    fn edited(&mut self, text: String) {
+        self.app.edited(Ok(text));
+        self.app.tick();
     }
 
     /// Everything on the screen, line by line.
@@ -305,7 +315,7 @@ fn the_other_screens_do_what_their_pages_do() {
     ui.press(KeyCode::Char('e'));
     let example = ui.app.take_edit().unwrap();
     assert!(example.contains(&path(root.join("repo"))), "{example}");
-    ui.app.edited(Ok("[job.x]\ndo = \"nothing\"\n".to_owned()));
+    ui.edited("[job.x]\ndo = \"nothing\"\n".to_owned());
     ui.shows("Nothing was saved.");
     ui.press(KeyCode::Char('e'));
     assert!(ui.app.take_edit().unwrap().contains("nothing"));
@@ -313,7 +323,7 @@ fn the_other_screens_do_what_their_pages_do() {
         "[job.docs]\nrepo = {:?}\ndo = \"verify\"\nevery = \"day\"\nat = \"02:30\"\n",
         path(root.join("repo"))
     );
-    ui.app.edited(Ok(jobs));
+    ui.edited(jobs);
     ui.shows("Saved. 1 jobs are scheduled.");
     ui.shows("docs");
     ui.shows("not yet");
