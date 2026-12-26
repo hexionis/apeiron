@@ -1375,3 +1375,24 @@ ADR 001–008 were made before Stage 0 began ([VISION.md](VISION.md)). ADR 009�
 | The library as WebAssembly, also for browsers | It needs files, threads and the network of the system |
 
 **Consequences.** A Go program needs a C compiler to be built. A slow `call` holds the event loop of Node.js, so a server makes it in a worker thread. A change of the schema also needs `sdk/generate.py`.
+
+## ADR-065: C# through P/Invoke, Java and Kotlin through the foreign function interface of Java
+
+**Status:** Accepted (2026-12-26)
+
+**Context.** C# and Java/Kotlin are the last SDKs of the next wave ([SDK.md](SDK.md) §5); the owner left out Swift and Zig. As with Go and JavaScript (ADR-064), each needs a way to call the C ABI and types for every operation.
+
+**Decision.** The C# SDK calls the library with source-generated P/Invoke and reads JSON with `System.Text.Json`, for .NET 10. Java and Kotlin share one SDK in Java, which calls the library with `java.lang.foreign` and reads JSON with Gson, for Java 22; JSpecify annotations tell Kotlin what may be null, and a test in Kotlin uses it. `sdk/generate.py` writes the types and methods of both. Waiting for a job asks the library every few milliseconds, so that it holds no native thread and can be interrupted.
+
+**Rationale.** Both ways are part of the platform: nothing has to be compiled in C, and a program needs only `libapeiron`. One SDK for Java and Kotlin cannot drift apart. .NET 10 is the version with long support, and Java 22 is the first with a final foreign function interface.
+
+**Alternatives considered.**
+
+| Alternative | Why not chosen |
+| --- | --- |
+| JNI for Java | Glue code in C to compile and ship for each system |
+| JNA or JNR | A dependency with native parts of its own, for what Java now does itself |
+| A separate Kotlin SDK | The same code twice; Kotlin uses Java classes well |
+| Jackson instead of Gson | Several libraries where Gson is one |
+
+**Consequences.** Programs on older versions of .NET or Java, and on Android, cannot use these SDKs. Java prints a warning unless it is started with `--enable-native-access`. The C# SDK reads types by reflection, so it is not for Native AOT.

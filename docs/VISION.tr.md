@@ -183,7 +183,7 @@ Tüm arayüzler aynı herkese açık API'nin istemcisidir. Bir işlem CLI'da yap
 Tek kaynak Rust çekirdeği ve onun C ABI'sidir. Diğer SDK'lar bu katmanı sarar, kendi mantığını yeniden yazmaz. Böylece aynı işlem her dilde aynı sonucu verir.
 
 - **İlk dalga:** Rust (yerel), C (ABI), Python, C++.
-- **Sonraki dalga:** Go, C#, Java/Kotlin, Swift, JavaScript/TypeScript, Zig.
+- **Sonraki dalga:** Go, C#, Java/Kotlin, JavaScript/TypeScript.
 - Her SDK dilin alışkanlıklarına uyar; iptal, zaman aşımı ve ilerleme bildirimini destekler; örnek uygulamalarla gelir.
 - Ortak test paketi: Aynı senaryolar tüm SDK'larda çalıştırılır ve sonuçları karşılaştırılır.
 

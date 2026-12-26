@@ -114,6 +114,27 @@ jobs:
           cd sdk/js
           npm ci --ignore-scripts
           APEIRON_LIB="../../target/debug/$lib" npm test
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+      - name: C# and Java SDKs
+        shell: bash
+        env:
+          DOTNET_CLI_TELEMETRY_OPTOUT: 1
+        run: |
+          case "$RUNNER_OS" in
+            Windows) lib="$(cygpath -m "$PWD")/target/debug/apeiron.dll" ;;
+            macOS) lib="$PWD/target/debug/libapeiron.dylib" ;;
+            *) lib="$PWD/target/debug/libapeiron.so" ;;
+          esac
+          export APEIRON_LIB="$lib"
+          dotnet test sdk/csharp/Tests
+          cd sdk/java
+          mvn -B -ntp test
       - name: Generated types are current
         if: runner.os == 'Linux'
         run: sdk/generate.py --check

@@ -1375,3 +1375,24 @@ ADR 001–008, Aşama 0 başlamadan önce alındı ([VISION.tr.md](VISION.tr.md)
 | Tarayıcılar için de, kütüphanenin WebAssembly hâli | Sistemin dosyalarını, iş parçacıklarını ve ağını ister |
 
 **Sonuçlar.** Bir Go programını derlemek C derleyicisi ister. Yavaş bir `call` Node.js'in olay döngüsünü bekletir; bu yüzden bir sunucu onu worker thread'de yapar. Şemadaki bir değişiklik `sdk/generate.py`'yi de ister.
+
+## ADR-065: C# P/Invoke ile, Java ve Kotlin Java'nın yabancı işlev arayüzüyle çağırır
+
+**Durum:** Kabul edildi (2026-12-26)
+
+**Bağlam.** C# ve Java/Kotlin, sonraki dalganın son SDK'larıdır ([SDK.tr.md](SDK.tr.md) §5); proje sahibi Swift ve Zig'den vazgeçti. Go ve JavaScript'te olduğu gibi (ADR-064) her biri C ABI'yi çağırmanın bir yolunu ve her işlemin türlerini ister.
+
+**Karar.** C# SDK'sı kütüphaneyi kaynak üretimli P/Invoke ile çağırır ve JSON'u `System.Text.Json` ile okur; .NET 10 içindir. Java ve Kotlin, Java ile yazılmış tek bir SDK'yı paylaşır; bu SDK kütüphaneyi `java.lang.foreign` ile çağırır, JSON'u Gson ile okur ve Java 22 içindir. JSpecify açıklamaları Kotlin'e neyin boş olabileceğini söyler; Kotlin ile yazılmış bir test onu kullanır. İkisinin türlerini ve yöntemlerini `sdk/generate.py` yazar. Bir işi beklemek kütüphaneye birkaç milisaniyede bir sorar; böylece yerel bir iş parçacığı tutmaz ve kesilebilir.
+
+**Gerekçe.** İki yol da platformun parçasıdır: C ile derlenecek bir şey yoktur ve bir program yalnızca `libapeiron`'u ister. Java ve Kotlin için tek SDK birbirinden uzaklaşamaz. .NET 10 uzun destekli sürümdür; Java 22 ise yabancı işlev arayüzünün kesinleştiği ilk sürümdür.
+
+**Değerlendirilen alternatifler.**
+
+| Alternatif | Neden seçilmedi |
+| --- | --- |
+| Java için JNI | Her sistem için derlenip dağıtılacak C ara kodu |
+| JNA ya da JNR | Java'nın artık kendi yaptığı iş için, kendi yerel parçaları olan bir bağımlılık |
+| Ayrı bir Kotlin SDK'sı | Aynı kod iki kez; Kotlin Java sınıflarını iyi kullanır |
+| Gson yerine Jackson | Gson'un tek olduğu yerde birkaç kütüphane |
+
+**Sonuçlar.** .NET ya da Java'nın eski sürümlerindeki ve Android'deki programlar bu SDK'ları kullanamaz. `--enable-native-access` ile başlatılmayan Java bir uyarı yazar. C# SDK'sı türleri yansımayla okur; bu yüzden Native AOT için değildir.

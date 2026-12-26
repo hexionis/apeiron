@@ -39,7 +39,7 @@ Temel tasarım fikirleri:
 | Katman | Sorumluluk | Crate | Durum |
 | --- | --- | --- | --- |
 | Arayüzler | CLI, arka plan hizmeti, masaüstü, terminal, web, mobil | `apeiron-cli`, `apeiron-daemon`, `apeiron-server`, `apeiron-desktop`, `apeiron-tui`, `apeiron-mount` | Devam ediyor (CLI, arka plan hizmeti, masaüstü, terminal, web ve bağlama tamamlandı) |
-| Herkese açık API | Kararlı Rust API; diğer diller için C ABI; üstünde SDK'lar | `apeiron`, `apeiron-ffi` | Devam ediyor (Rust API, C ABI, Python, C++, Go ve JavaScript/TypeScript SDK'ları tamamlandı) |
+| Herkese açık API | Kararlı Rust API; diğer diller için C ABI; üstünde SDK'lar | `apeiron`, `apeiron-ffi` | Devam ediyor (Rust API, C ABI, Python, C++, Go, JavaScript/TypeScript, C# ve Java/Kotlin SDK'ları tamamlandı) |
 | Hizmetler | Sürümleme, arşiv, yedek, senkron, arama, politika | `apeiron-services`, `apeiron-git` | Devam ediyor (yedek, geri yükleme, fark, senkron, birleştirme, arama, Git içe ve dışa aktarma) |
 | Çekirdek | Nesne modeli, depolama motoru, bütünlük, şifreleme, işlem günlüğü | `apeiron-core` | Devam ediyor |
 | Depolama hedefleri | Yerel disk, harici disk, ağ depolaması, uzak hedefler | `apeiron-core` (`Store`, klasörler), `apeiron-remote` (SFTP, S3, `peer://` ile başka bir cihaz), `apeiron-plugin` (depolama arka ucu eklentileri, `plugin://`) | Tamamlandı |

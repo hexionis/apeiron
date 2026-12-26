@@ -39,7 +39,7 @@ Key design ideas:
 | Layer | Responsibility | Crate | Status |
 | --- | --- | --- | --- |
 | Interfaces | CLI, background service, desktop, terminal, web, mobile | `apeiron-cli`, `apeiron-daemon`, `apeiron-server`, `apeiron-desktop`, `apeiron-tui`, `apeiron-mount` | In progress (CLI, background service, desktop, terminal, web and mount done) |
-| Public API | Stable Rust API; C ABI for other languages; SDKs on top | `apeiron`, `apeiron-ffi` | In progress (Rust API, C ABI, Python, C++, Go and JavaScript/TypeScript SDKs done) |
+| Public API | Stable Rust API; C ABI for other languages; SDKs on top | `apeiron`, `apeiron-ffi` | In progress (Rust API, C ABI, Python, C++, Go, JavaScript/TypeScript, C# and Java/Kotlin SDKs done) |
 | Services | Versioning, archive, backup, sync, search, policy | `apeiron-services`, `apeiron-git` | In progress (backup, restore, diff, sync, merge, search, Git import and export) |
 | Core | Object model, storage engine, integrity, encryption, operation log | `apeiron-core` | In progress |
 | Storage targets | Local disk, external disk, network storage, remote targets | `apeiron-core` (`Store`, folders), `apeiron-remote` (SFTP, S3, another device with `peer://`), `apeiron-plugin` (storage backend plugins, `plugin://`) | Done |

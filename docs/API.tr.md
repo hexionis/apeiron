@@ -11,7 +11,7 @@ Herkese açık API, Apeiron'a girmenin tek yoludur. CLI, arka plan hizmeti, masa
 ```mermaid
 flowchart TB
     APPS["Uygulamalar<br/>CLI · Arka plan hizmeti · Masaüstü · Web · Üçüncü taraf"]
-    SDK["SDK'lar<br/>Python · C++ · Go · C# · Java/Kotlin · Swift · JS/TS · Zig"]
+    SDK["SDK'lar<br/>Python · C++ · Go · C# · Java/Kotlin · JS/TS"]
     CABI["C ABI<br/>kararlı, sürümlü"]
     RAPI["Rust API<br/>herkese açık crate"]
     SVC["Hizmetler"]
@@ -158,7 +158,7 @@ Workspace bunu belirtir (`rust-version`, şu an 1.97) CI ise güncel kararlı Ru
 | --- | --- | --- |
 | İlk | Rust (yerel), C (ABI), Python | Tamamlandı |
 | İlk | C++ | Tamamlandı |
-| Sonraki | Go, C#, Java/Kotlin, Swift, JavaScript/TypeScript, Zig | Planlandı |
+| Sonraki | Go, C#, Java/Kotlin, JavaScript/TypeScript | Tamamlandı |
 
 ## 8. Rust API spesifikasyonu
 

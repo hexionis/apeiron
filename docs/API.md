@@ -11,7 +11,7 @@ The public API is the only way into Apeiron. The CLI, the background service, th
 ```mermaid
 flowchart TB
     APPS["Applications<br/>CLI · Daemon · Desktop · Web · Third-party apps"]
-    SDK["SDKs<br/>Python · C++ · Go · C# · Java/Kotlin · Swift · JS/TS · Zig"]
+    SDK["SDKs<br/>Python · C++ · Go · C# · Java/Kotlin · JS/TS"]
     CABI["C ABI<br/>stable, versioned"]
     RAPI["Rust API<br/>public crate"]
     SVC["Services"]
@@ -158,7 +158,7 @@ The workspace declares it (`rust-version`, now 1.97), and CI builds with the cur
 | --- | --- | --- |
 | First | Rust (native), C (ABI), Python | Done |
 | First | C++ | Done |
-| Next | Go, C#, Java/Kotlin, Swift, JavaScript/TypeScript, Zig | Planned |
+| Next | Go, C#, Java/Kotlin, JavaScript/TypeScript | Done |
 
 ## 8. Rust API specification
 

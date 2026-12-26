@@ -183,7 +183,7 @@ All interfaces are clients of the same public API. If an operation can be done i
 The single source is the Rust core and its C ABI. Other SDKs wrap this layer and do not rewrite its logic. This way the same operation gives the same result in every language.
 
 - **First wave:** Rust (native), C (ABI), Python, C++.
-- **Next wave:** Go, C#, Java/Kotlin, Swift, JavaScript/TypeScript, Zig.
+- **Next wave:** Go, C#, Java/Kotlin, JavaScript/TypeScript.
 - Each SDK follows the habits of its language; supports cancellation, timeouts and progress reporting; ships with example applications.
 - Shared test suite: The same scenarios run in every SDK and their results are compared.
 
