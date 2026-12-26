@@ -573,7 +573,7 @@ async function browse(snapshot, path) {
     const parts = path.split("/").filter(Boolean);
     const crumbs = h("div", { class: "crumbs" },
       h("button", { type: "button", class: "link", onclick: () => browse(snapshot, "") }, "/"),
-      parts.map((part, i) => [
+      parts.flatMap((part, i) => [
         " / ",
         h("button", { type: "button", class: "link", onclick: () => browse(snapshot, parts.slice(0, i + 1).join("/")) }, part),
       ]),
@@ -1612,7 +1612,7 @@ async function shared(secret, path = "") {
       const parts = path.split("/").filter(Boolean);
       const crumbs = h("div", { class: "crumbs" },
         h("button", { type: "button", class: "link", onclick: () => shared(secret, "") }, view.name || "/"),
-        parts.map((part, i) => [
+        parts.flatMap((part, i) => [
           " / ",
           h("button", { type: "button", class: "link", onclick: () => shared(secret, parts.slice(0, i + 1).join("/")) }, part),
         ]),
